@@ -556,6 +556,32 @@ Describe 'Change history (Activity Log)' {
         $u | Should -Not -Match ' '
         [uri]::UnescapeDataString($u) | Should -Match "eventTimestamp ge '2026-11-01T00:00:00Z' and eventTimestamp le '2026-11-26T08:30:00Z' and resourceGroupName eq 'rg-net'"
     }
+    It 'builds resource-scoped and subscription-wide queries too, selecting the event id' {
+        $from = [datetime]::new(2026, 11, 1, 0, 0, 0, [DateTimeKind]::Utc); $to = [datetime]::new(2026, 11, 26, 8, 30, 0, [DateTimeKind]::Utc)
+        $r = [uri]::UnescapeDataString((Get-ActivityLogUrl 's1' '' $from $to -ResourceUri $script:nsgId))
+        $r | Should -Match "eventTimestamp le '2026-11-26T08:30:00Z' and resourceUri eq '$([regex]::Escape($script:nsgId))'&"
+        $r | Should -Not -Match 'resourceGroupName'
+        $r | Should -Match 'select=eventDataId,eventTimestamp,operationName,resourceId,status,caller,correlationId'
+        $s = [uri]::UnescapeDataString((Get-ActivityLogUrl 's1' '' $from $to))
+        $s | Should -Match "eventTimestamp le '2026-11-26T08:30:00Z'&"
+        $s | Should -Not -Match 'resourceUri|resourceGroupName'
+    }
+    It 'finds the top-level resource above a child or extension resource' {
+        Get-ParentResourceId "$($script:nsgId)/securityRules/AllowMgmt" | Should -Be $script:nsgId
+        Get-ParentResourceId "$($script:nsgId)/providers/Microsoft.Insights/diagnosticSettings/toLaw" | Should -Be $script:nsgId
+        Get-ParentResourceId '/subscriptions/s1/resourcegroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet/subnets/snet-apim/' | Should -Be '/subscriptions/s1/resourcegroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet'
+        Get-ParentResourceId $script:nsgId | Should -Be ''
+        Get-ParentResourceId '/subscriptions/s1/resourceGroups/rg-net/providers/Microsoft.Resources/deployments/d1' | Should -Be ''
+        Get-ParentResourceId '/subscriptions/s1/resourceGroups/rg-net' | Should -Be ''
+        Get-ParentResourceId '/subscriptions/s1/providers/Microsoft.Authorization/policyAssignments/pa' | Should -Be ''
+        Get-ParentResourceId '' | Should -Be ''
+    }
+    It 'keys an event by its id, or without one by its time, operation, resource, correlation and status' {
+        $e = New-Event 'Microsoft.Network/networkSecurityGroups/securityRules/write' "$($script:nsgId)/securityRules/X/"
+        Get-EventKey $e | Should -BeExactly '2026-11-20T10:00:00Z|microsoft.network/networksecuritygroups/securityrules/write|/subscriptions/s1/resourcegroups/rg-net/providers/microsoft.network/networksecuritygroups/nsg-apim/securityrules/x||succeeded'
+        $e | Add-Member eventDataId ' EV-1 '
+        Get-EventKey $e | Should -BeExactly 'ev-1'
+    }
     It 'keys resource groups by subscription, case-insensitively' {
         Get-ResourceGroupKey '/subscriptions/S1/resourceGroups/RG-Net/providers/x/y/z' | Should -Be 's1|rg-net'
         Get-ResourceGroupKey 'not-an-id' | Should -Be ''
@@ -737,5 +763,146 @@ Describe 'Global policy read as format=xml' {
         $p = Get-PolicyIngressControls $xml
         $p.parsed | Should -BeFalse
         $p.note | Should -BeLike 'policy XML could not be parsed*'
+    }
+}
+
+Describe 'Resolve-ActivityScope: does a resource-scoped query return child resources?' {
+    BeforeAll {
+        $script:nsgA = '/subscriptions/s1/resourceGroups/rg-net/providers/Microsoft.Network/networkSecurityGroups/nsg-a'
+        function New-LogEvent([string]$ResourceId, [string]$Op = 'Microsoft.Network/networkSecurityGroups/securityRules/write') {
+            [pscustomobject]@{ operationName = [pscustomobject]@{ value = $Op }; status = [pscustomobject]@{ value = 'Succeeded' }; resourceId = $ResourceId; eventTimestamp = '2026-11-20T10:00:00Z' }
+        }
+    }
+    BeforeEach {
+        # The state the script keeps around the check, as the main flow sets it up
+        $script:activityScope = ''; $script:activityProbed = @{}; $script:failures = @(); $script:resourceEventCache = @{}
+        $script:activityCheckLog = @(); $script:activityReads = @{ resource = 0; group = 0 }; $script:checkPages = 0
+        $script:changesFrom = [datetime]::new(2026, 11, 1, 0, 0, 0, [DateTimeKind]::Utc); $script:changesTo = [datetime]::new(2026, 11, 30, 0, 0, 0, [DateTimeKind]::Utc)
+        $script:sample = @(); $script:answer = @(); $script:resourceUris = [System.Collections.Generic.List[string]]::new(); $script:checkFails = $false; $script:sampleFails = $false
+        Mock Write-Host { }
+        Mock Get-Paged {
+            $f = [uri]::UnescapeDataString($Url)
+            if ($f -match "resourceUri eq '([^']+)'") {
+                $script:resourceUris.Add($Matches[1]); $script:checkPages = $MaxPages
+                if ($script:checkFails) { $script:failures += [pscustomobject]@{ url = $Url; error = 'HTTP 500 server error' }; return }
+                return $script:answer
+            }
+            if ($MaxPages -ne 3) { throw "the subscription-wide sample must stop after three pages, got MaxPages $MaxPages" }
+            if ($script:sampleFails) { $script:failures += [pscustomobject]@{ url = $Url; error = 'HTTP 403 AuthorizationFailed' }; return }
+            return $script:sample
+        }
+    }
+    It 'reads per resource when the child event comes back, asking in another letter case than the event uses' {
+        $script:sample = @((New-LogEvent "$($script:nsgA)/securityRules/AllowX"))
+        $script:answer = @((New-LogEvent "$($script:nsgA)/securityRules/AllowX"), (New-LogEvent $script:nsgA 'Microsoft.Network/networkSecurityGroups/write'))
+        Resolve-ActivityScope 's1' | Should -Be 'resource'
+        $script:resourceUris.Count | Should -Be 1
+        $script:resourceUris[0] | Should -BeExactly $script:nsgA.ToLowerInvariant()
+        $script:checkPages | Should -Be 5   # the child event is among the newest pages; a bounded read, not cached
+        @($script:activityCheckLog) | Should -Be @('Azure confirmed on nsg-a/AllowX that a resource-scoped query returns child resources')
+        Resolve-ActivityScope 's2' | Should -Be 'resource'   # settled for the run: no further queries
+        Should -Invoke Get-Paged -Times 2 -Exactly
+    }
+    It 'reads resource groups when only the parent comes back' {
+        $script:sample = @((New-LogEvent "$($script:nsgA)/securityRules/AllowX"))
+        $script:answer = @((New-LogEvent $script:nsgA 'Microsoft.Network/networkSecurityGroups/write'))
+        Resolve-ActivityScope 's1' | Should -Be 'group'
+        Resolve-ActivityScope 's2' | Should -Be 'group'
+        Should -Invoke Get-Paged -Times 2 -Exactly
+        @($script:activityCheckLog) | Should -Be @('a resource-scoped query for nsg-a, asked in another letter case, did not return its child AllowX')
+    }
+    It 'has no verdict without a child-resource event, remembers that for the subscription and tries the next one' {
+        $script:sample = @((New-LogEvent $script:nsgA 'Microsoft.Network/networkSecurityGroups/write'), (New-LogEvent '/subscriptions/s1/resourceGroups/rg-net/providers/Microsoft.Resources/deployments/d1' 'Microsoft.Resources/deployments/write'))
+        Resolve-ActivityScope 's1' | Should -Be ''
+        Resolve-ActivityScope 's1' | Should -Be ''
+        Should -Invoke Get-Paged -Times 1 -Exactly
+        Resolve-ActivityScope 's2' | Should -Be ''
+        Should -Invoke Get-Paged -Times 2 -Exactly
+        @($script:activityCheckLog) | Should -Be @('subscription s1: no child-resource event in its first pages', 'subscription s2: no child-resource event in its first pages')
+    }
+    It 'has no verdict when the check query fails, or when the sample cannot be read' {
+        $script:sample = @((New-LogEvent "$($script:nsgA)/securityRules/AllowX")); $script:checkFails = $true
+        Resolve-ActivityScope 's1' | Should -Be ''
+        @($script:failures).Count | Should -Be 1
+        $script:failures[0].error | Should -BeLike 'check query, results unaffected (whole resource groups were read instead): HTTP 500*'
+        $script:sampleFails = $true
+        Resolve-ActivityScope 's2' | Should -Be ''
+        @($script:failures).Count | Should -Be 2
+        $script:failures[1].error | Should -BeLike 'check query, results unaffected*HTTP 403*'
+        Should -Invoke Get-Paged -Times 3 -Exactly   # the sample and the check for s1, the sample for s2
+        @($script:activityCheckLog) | Should -Be @('the check query on nsg-a/AllowX failed (see failed-calls.csv)', 'the first pages of subscription s2 could not be read (see failed-calls.csv)')
+    }
+    It 'checks the instance''s subscription first, then those of the watched resources, until a verdict' {
+        Mock Resolve-ActivityScope { if ($SubscriptionId -eq 'hub') { 'resource' } else { '' } }
+        $ids = @('/subscriptions/hub/resourceGroups/rg-net/providers/Microsoft.Network/networkSecurityGroups/nsg-hub', '/subscriptions/SPOKE/resourceGroups/rg-apim/providers/Microsoft.Network/virtualNetworks/vnet', '/subscriptions/hub/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-hub')
+        Resolve-InstanceActivityScope 'Spoke' $ids | Should -Be 'resource'
+        Should -Invoke Resolve-ActivityScope -Times 2 -Exactly
+        Should -Invoke Resolve-ActivityScope -Times 1 -Exactly -ParameterFilter { $SubscriptionId -eq 'spoke' }
+        Should -Invoke Resolve-ActivityScope -Times 1 -Exactly -ParameterFilter { $SubscriptionId -eq 'hub' }
+        Mock Resolve-ActivityScope { 'group' }
+        Resolve-InstanceActivityScope 'spoke' $ids | Should -Be 'group'
+        Should -Invoke Resolve-ActivityScope -Times 3 -Exactly   # one more call: the first subscription settled it
+        Mock Resolve-ActivityScope { '' }
+        Resolve-InstanceActivityScope 'spoke' @() | Should -Be ''
+        Resolve-InstanceActivityScope '' @() | Should -Be ''
+    }
+    It 'checks with an NSG rule before any other nested resource, and with a nested resource before an extension resource' {
+        $vnet = '/subscriptions/s1/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet'
+        $diag = New-LogEvent "$($script:nsgA)/providers/Microsoft.Insights/diagnosticSettings/d" 'Microsoft.Insights/diagnosticSettings/write'
+        $subnet = New-LogEvent "$vnet/subnets/s1" 'Microsoft.Network/virtualNetworks/subnets/write'
+        $script:sample = @($diag, $subnet, (New-LogEvent "$($script:nsgA)/securityRules/AllowX"))
+        Resolve-ActivityScope 's1' | Should -Be 'group'
+        $script:resourceUris[0] | Should -BeExactly $script:nsgA.ToLowerInvariant()
+        $script:activityScope = ''; $script:activityProbed = @{}; $script:resourceUris.Clear(); $script:resourceEventCache = @{}
+        $script:sample = @($diag, $subnet)
+        Resolve-ActivityScope 's1' | Should -Be 'group'
+        $script:resourceUris[0] | Should -BeExactly $vnet.ToLowerInvariant()
+        $script:activityScope = ''; $script:activityProbed = @{}; $script:resourceUris.Clear(); $script:resourceEventCache = @{}
+        $script:sample = @($diag)
+        Resolve-ActivityScope 's1' | Should -Be 'group'
+        $script:resourceUris[0] | Should -BeExactly $script:nsgA.ToLowerInvariant()
+    }
+    It 'asks in upper case when the event already records the parent in lower case' {
+        $low = $script:nsgA.ToLowerInvariant()
+        $script:sample = @((New-LogEvent "$low/securityRules/AllowX")); $script:answer = @((New-LogEvent "$low/securityRules/AllowX"))
+        Resolve-ActivityScope 's1' | Should -Be 'resource'
+        $script:resourceUris[0] | Should -BeExactly $low.ToUpperInvariant()
+    }
+    It 'words the report note from how many instances were read each way and what the checks found' {
+        $script:activityReads = @{ resource = 3; group = 0 }; $script:activityCheckLog = @('Azure confirmed on nsg-a/AllowX that a resource-scoped query returns child resources')
+        Get-ActivityReadNote | Should -Be 'The log was read per watched resource (Azure confirmed on nsg-a/AllowX that a resource-scoped query returns child resources).'
+        $script:activityReads = @{ resource = 0; group = 2 }; $script:activityCheckLog = @('subscription s1: no child-resource event in its first pages', 'the check query on nsg-a/AllowX failed (see failed-calls.csv)')
+        Get-ActivityReadNote | Should -Be 'The log was read per resource group (subscription s1: no child-resource event in its first pages; the check query on nsg-a/AllowX failed (see failed-calls.csv)).'
+        $script:activityReads = @{ resource = 2; group = 1 }; $script:activityCheckLog += 'Azure confirmed on nsg-b/AllowY that a resource-scoped query returns child resources'
+        Get-ActivityReadNote | Should -Be 'The log was read per watched resource for 2 instance(s) and per resource group for 1 analysed before the check reached a verdict (subscription s1: no child-resource event in its first pages; the check query on nsg-a/AllowX failed (see failed-calls.csv); Azure confirmed on nsg-b/AllowY that a resource-scoped query returns child resources).'
+        $script:activityReads = @{ resource = 0; group = 0 }; $script:activityCheckLog = @()
+        Get-ActivityReadNote | Should -Be 'The log was read per resource group.'
+    }
+}
+
+Describe 'Get-Paged: bounded reads and progress' {
+    BeforeEach {
+        $script:failures = @(); $script:n = 0; $script:lines = @()
+        Mock Get-ArmToken { 'token' }
+        Mock Invoke-RestMethod { $script:n++; [pscustomobject]@{ value = @("item$($script:n)"); nextLink = $(if ($script:n -lt 12) { "https://management.azure.com/subscriptions/s1/x?page=$($script:n + 1)" } else { $null }) } }
+        Mock Write-Host { $script:lines += "$Object" }
+    }
+    It 'stops after -MaxPages pages' {
+        $items = @(Get-Paged 'https://management.azure.com/subscriptions/s1/x?page=1' -MaxPages 3)
+        $items | Should -Be @('item1', 'item2', 'item3')
+        Should -Invoke Invoke-RestMethod -Times 3 -Exactly
+        @($script:failures).Count | Should -Be 0
+    }
+    It 'prints progress every ten pages and a total at the end with -Label' {
+        $items = @(Get-Paged 'https://management.azure.com/subscriptions/s1/x?page=1' -Label 'resource group rg-net')
+        $items.Count | Should -Be 12
+        @($script:lines | Where-Object { $_ -like '*resource group rg-net: 10 events in 10 pages so far, * s...' }).Count | Should -Be 1
+        @($script:lines | Where-Object { $_ -like '*resource group rg-net: 12 events in 12 pages, * s' }).Count | Should -Be 1
+        @($script:lines).Count | Should -Be 2
+    }
+    It 'prints nothing for a single page' {
+        Mock Invoke-RestMethod { [pscustomobject]@{ value = @('only') } }
+        @(Get-Paged 'https://management.azure.com/subscriptions/s1/x' -Label 'nsg-a') | Should -Be @('only')
+        @($script:lines).Count | Should -Be 0
     }
 }

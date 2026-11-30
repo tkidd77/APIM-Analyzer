@@ -59,16 +59,32 @@ BeforeAll {
         }
         throw "unexpected Resource Graph query: $Query"
     }
-    # Activity Log: the fixture's events for the queried resource group; $script:activityFailRg simulates an unreadable one
-    $script:activityFailRg = ''
+    # Activity Log: the fixture's events for the queried resource group, resource (with its child resources, or without
+    # them when $script:activityUriMode is 'exact') or subscription (its first pages, for the child-resource check;
+    # $script:activityHideChildren leaves that check nothing to work with). $script:activityFailRg and
+    # $script:activityFailId simulate an unreadable resource group or resource.
+    $script:activityFailRg = ''; $script:activityFailId = ''; $script:activityUriMode = 'children'; $script:activityHideChildren = $false
     $script:activityQueries = [System.Collections.Generic.List[string]]::new()
-    function Get-Paged([string]$Url) {
-        if ($Url -match '/providers/Microsoft\.Insights/eventtypes/management/values\?') {
+    function Get-Paged([string]$Url, [int]$MaxPages = 0, [string]$Label = '') {
+        if ($Url -match '^https://management\.azure\.com/subscriptions/([^/]+)/providers/Microsoft\.Insights/eventtypes/management/values\?') {
+            $sub = $Matches[1]
             $script:activityQueries.Add($Url)
-            if ([uri]::UnescapeDataString($Url) -notmatch "resourceGroupName eq '([^']+)'") { throw "Activity Log query without a resource group: $Url" }
-            $rg = $Matches[1]
-            if ($rg -ieq $script:activityFailRg) { $script:failures += [pscustomobject]@{ url = $Url; error = 'HTTP 403 AuthorizationFailed' }; return }
-            return @($script:fixture.activityLog | Where-Object { "$($_.resourceId)" -match "/resourceGroups/$([regex]::Escape($rg))/" })
+            $filter = [uri]::UnescapeDataString($Url)
+            if ($filter -notmatch "eventTimestamp ge '[^']+' and eventTimestamp le '[^']+'") { throw "Activity Log query without a time window: $Url" }
+            $fail = { $script:failures += [pscustomobject]@{ url = $Url; error = 'HTTP 403 AuthorizationFailed' } }
+            $inSub = @($script:fixture.activityLog | Where-Object { "$($_.resourceId)" -match "^/subscriptions/$([regex]::Escape($sub))/" })
+            if ($filter -match "resourceUri eq '([^']+)'") {
+                $id = $Matches[1].TrimEnd('/')
+                if (($script:activityFailId -and $id -ieq $script:activityFailId) -or ($script:activityFailRg -and $id -match "/resourceGroups/$([regex]::Escape($script:activityFailRg))/")) { & $fail; return }
+                return @($inSub | Where-Object { $r = "$($_.resourceId)".TrimEnd('/'); $r -ieq $id -or ($script:activityUriMode -ne 'exact' -and $r.StartsWith("$id/", [StringComparison]::OrdinalIgnoreCase)) })
+            }
+            if ($filter -match "resourceGroupName eq '([^']+)'") {
+                $rg = $Matches[1]
+                if ($rg -ieq $script:activityFailRg) { & $fail; return }
+                return @($inSub | Where-Object { "$($_.resourceId)" -match "/resourceGroups/$([regex]::Escape($rg))/" })
+            }
+            if ($MaxPages -le 0) { throw "unbounded subscription-wide Activity Log query: $Url" }
+            return @($inSub | Where-Object { -not $script:activityHideChildren -or -not (Get-ParentResourceId "$($_.resourceId)") })
         }
         $c = $script:fixture.afdChildren
         if ($Url -match '/afdEndpoints\?') { return @($c.endpoints) }
@@ -267,6 +283,7 @@ Describe 'End-to-end run: change history since the exposure window' {
         $script:activityFailRg = ''
         $script:activityQueries.Clear()   # count only this run's Activity Log queries
         $script:hist = Invoke-IngressFlow -OutDir (Join-Path $TestDrive 'history')
+        $script:histQueries = @($script:activityQueries | ForEach-Object { [uri]::UnescapeDataString($_) })   # this run's queries, decoded
         $script:hs = @{}; foreach ($s in $script:hist.summary) { $script:hs[$s.apim] = $s }
     }
     It 'flags an NSG rule change on the APIM subnet, once, in its own case-insensitive resource group' {
@@ -307,8 +324,52 @@ Describe 'End-to-end run: change history since the exposure window' {
         Get-Content (Join-Path $run.outDir 'console.txt') -Raw | Should -Match 'The Activity Log keeps 90 days; reading changes from 20\d\d-\d\d-\d\d instead of 2025-01-01'
         ($run.summary | Where-Object apim -eq 'apim-internal-dnat').changesSince | Should -BeLike 'no changes since 20*'
     }
-    It 'reads each resource group once' {
-        $script:activityQueries.Count | Should -Be (@($script:activityQueries | Sort-Object -Unique).Count)
+    It 'reads each watched resource once (the check''s own query aside), after checking on the subscription''s own log that a resource-scoped query returns child resources' {
+        Get-Content (Join-Path $script:hist.outDir 'console.txt') -Raw | Should -Match "returns child resources \(checked on nsg-apim-int-open/AllowInternet3443\)"
+        @($script:histQueries | Where-Object { $_ -match 'resourceGroupName eq' }).Count | Should -Be 0
+        @($script:histQueries | Where-Object { $_ -notmatch 'resourceUri eq' }).Count | Should -Be 1   # the subscription's first pages, for the check
+        # the check asks for the parent in lower case, as the event records it in mixed case; the instance that watches the NSG then reads it in full
+        @($script:histQueries | Where-Object { $_ -cmatch "resourceUri eq '/subscriptions/[^']*/networksecuritygroups/nsg-apim-int-open'" }).Count | Should -Be 2
+        $repeated = @($script:histQueries | Group-Object | Where-Object Count -gt 1)
+        $repeated.Count | Should -Be 1   # the check's bounded read of nsg-apim-int-open is not cached; the instance that watches it reads it again
+        $repeated[0].Name | Should -Match "resourceUri eq '[^']*/networksecuritygroups/nsg-apim-int-open'"
+        $repeated[0].Count | Should -Be 2
+        Get-Content (Join-Path $script:hist.outDir 'ingress-report.md') -Raw | Should -Match 'The log was read per watched resource \(Azure confirmed on nsg-apim-int-open/AllowInternet3443 that a resource-scoped query returns child resources\)\.'
+        @($script:hist.summary | Where-Object changesRead -ne 'per resource').Count | Should -Be 0
+    }
+    It 'reads whole resource groups when the child resources do not come back, with the same result' {
+        $script:activityUriMode = 'exact'; $script:activityQueries.Clear()
+        try { $run = Invoke-IngressFlow -OutDir (Join-Path $TestDrive 'history-exact') } finally { $script:activityUriMode = 'children' }
+        Get-Content (Join-Path $run.outDir 'console.txt') -Raw | Should -Match "a resource-scoped query for nsg-apim-int-open, asked in another letter case, did not return its child AllowInternet3443"
+        @($script:activityQueries | Where-Object { [uri]::UnescapeDataString($_) -match 'resourceGroupName eq' }).Count | Should -BeGreaterThan 0
+        foreach ($name in $script:hs.Keys) { ($run.summary | Where-Object apim -eq $name).changesSince | Should -Be $script:hs[$name].changesSince }
+        @(Import-Csv (Join-Path $run.outDir 'network-changes.csv')).Count | Should -Be 6
+        Get-Content (Join-Path $run.outDir 'ingress-report.md') -Raw | Should -Match 'The log was read per resource group \(a resource-scoped query for nsg-apim-int-open, asked in another letter case, did not return its child AllowInternet3443\)\.'
+        @($run.summary | Where-Object changesRead -ne 'per resource group').Count | Should -Be 0
+    }
+    It 'reads whole resource groups when no child-resource event is there to check with' {
+        $script:activityHideChildren = $true
+        try { $run = Invoke-IngressFlow -OutDir (Join-Path $TestDrive 'history-unchecked') } finally { $script:activityHideChildren = $false }
+        Get-Content (Join-Path $run.outDir 'console.txt') -Raw | Should -Match 'no child-resource event in the first pages of subscription 00000000-0000-0000-0000-000000000001'
+        foreach ($name in $script:hs.Keys) { ($run.summary | Where-Object apim -eq $name).changesSince | Should -Be $script:hs[$name].changesSince }
+        Get-Content (Join-Path $run.outDir 'ingress-report.md') -Raw | Should -Match 'The log was read per resource group \(subscription 00000000-0000-0000-0000-000000000001: no child-resource event in its first pages\)\.'
+    }
+    It 'labels a failed check query as harmless in failed-calls.csv and keeps the closing warning for real failures' {
+        $script:activityFailRg = 'rg-net'
+        try { $run = Invoke-IngressFlow -OutDir (Join-Path $TestDrive 'history-fail-check') } finally { $script:activityFailRg = '' }
+        $rows = @(Import-Csv (Join-Path $run.outDir 'failed-calls.csv'))
+        @($rows | Where-Object { $_.error -like 'check query, results unaffected (whole resource groups were read instead): HTTP 403*' }).Count | Should -Be 1
+        @($rows | Where-Object { $_.error -like 'HTTP 403*' }).Count | Should -BeGreaterThan 0   # the resource-group read of rg-net itself
+        $console = Get-Content (Join-Path $run.outDir 'console.txt') -Raw
+        $console | Should -Match 'the check query on nsg-apim-int-open/AllowInternet3443 failed \(see failed-calls.csv\)'
+        $console | Should -Match '1 API call\(s\) failed - see failed-calls.csv \(results for those resources are incomplete\)'
+        Get-Content (Join-Path $run.outDir 'ingress-report.md') -Raw | Should -Match 'The log was read per resource group \(the check query on nsg-apim-int-open/AllowInternet3443 failed \(see failed-calls.csv\)\)\.'
+    }
+    It 'says unknown for the instance whose watched resource cannot be read' {
+        $script:activityFailId = '/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-net/providers/Microsoft.Network/FrontDoorWebApplicationFirewallPolicies/waffdprevention'
+        try { $run = Invoke-IngressFlow -OutDir (Join-Path $TestDrive 'history-fail-id') } finally { $script:activityFailId = '' }
+        ($run.summary | Where-Object apim -eq 'apim-internal-locked').changesSince | Should -Be 'unknown (Activity Log not readable for waffdprevention)'
+        ($run.summary | Where-Object apim -eq 'apim-internal-3443-open').changesSince | Should -BeLike 'CHANGED: 1 change(s)*'
     }
     It 'reports the changes in the report and network-changes.csv' {
         $report = Get-Content (Join-Path $script:hist.outDir 'ingress-report.md') -Raw

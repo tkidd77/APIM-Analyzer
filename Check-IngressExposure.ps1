@@ -19,7 +19,9 @@ unrecognized SKU for review. -AllInstances analyses every instance you can see.
 Current state vs. the exposure window: everything above is today's configuration. The Activity Log is read for
 changes since -ChangesSince (default 1 Nov 2026) to the instance, its subnets (and their VNets) and NSGs, and the
 front ends, gateway-subnet NSGs, firewall policy chains, IP groups and WAF policies that reach it, so an instance
-that was locked down after the incident is flagged rather than looking safe.
+that was locked down after the incident is flagged rather than looking safe. Each watched resource is read with its
+own query once Azure has shown, on an event of the instance's subscription or of a watched resource's, that a
+resource-scoped query returns child resources; otherwise whole resource groups are read, which is slow in a busy group.
 
 Author:  Tim Kidd (ingress analysis), building on the APIM incident tools by Mathias Haas, Fidelity Consulting AB
 License: MIT (see LICENSE). Provided as is, without warranty.
@@ -160,9 +162,13 @@ function Invoke-ArmGet([string]$Url) {
     }
     return $res
 }
-function Get-Paged([string]$Url) {
+# -MaxPages stops after that many pages (0: all of them). -Label prints progress every ten pages and a total at the
+# end: the Activity Log of a busy resource group runs to hundreds of pages at 50 queries per 30 seconds, and a script
+# that prints nothing meanwhile looks hung.
+function Get-Paged([string]$Url, [int]$MaxPages = 0, [string]$Label = '') {
     $orig = $Url
     $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $pages = 0; $count = 0; $clock = [System.Diagnostics.Stopwatch]::StartNew()
     while ($Url) {
         if (-not $seen.Add($Url)) { $script:failures += [pscustomobject]@{ url = $orig; error = 'Repeated nextLink; paging aborted.' }; return }
         $res = Invoke-ArmGet $Url
@@ -170,8 +176,12 @@ function Get-Paged([string]$Url) {
         try { Assert-ResponseCollection $res.data 'value' $Url }
         catch { $script:failures += [pscustomobject]@{ url = $orig; error = $_.Exception.Message }; return }
         $res.data.value
+        $pages++; if ($null -ne $res.data.value) { $count += @($res.data.value).Count }
         $Url = $res.data.nextLink
+        if ($MaxPages -gt 0 -and $pages -ge $MaxPages) { break }
+        if ($Label -and $Url -and $pages % 10 -eq 0) { Write-Host "    $Label`: $count events in $pages pages so far, $([int]$clock.Elapsed.TotalSeconds) s..." }
     }
+    if ($Label -and $pages -gt 1) { Write-Host "    $Label`: $count events in $pages pages, $([int]$clock.Elapsed.TotalSeconds) s" }
 }
 function Get-One([string]$Url) {
     $res = Invoke-ArmGet $Url
@@ -953,12 +963,26 @@ function Select-UniqueChange($Entries) {
     }
     $keep
 }
-# Activity Log query for one resource group (the API filters by resource group, not by a resource and its children)
-function Get-ActivityLogUrl([string]$SubscriptionId, [string]$ResourceGroup, [datetime]$From, [datetime]$To) {
+# Activity Log query for one resource group, one resource (-ResourceUri) or the whole subscription. The filter grammar
+# allows nothing finer: no resource type, category or operation. A resource group's log holds every event of every
+# category (policy evaluations, Defender assessments, key listings, autoscale, health), so it runs to thousands of
+# pages in a busy group, while a resource-scoped query answers with the handful of events on that resource.
+function Get-ActivityLogUrl([string]$SubscriptionId, [string]$ResourceGroup, [datetime]$From, [datetime]$To, [string]$ResourceUri = '') {
     $fmt = "yyyy-MM-dd'T'HH:mm:ss'Z'"; $inv = [cultureinfo]::InvariantCulture
-    $filter = "eventTimestamp ge '$($From.ToString($fmt, $inv))' and eventTimestamp le '$($To.ToString($fmt, $inv))' and resourceGroupName eq '$ResourceGroup'"
+    $filter = "eventTimestamp ge '$($From.ToString($fmt, $inv))' and eventTimestamp le '$($To.ToString($fmt, $inv))'"
+    if ($ResourceUri) { $filter += " and resourceUri eq '$ResourceUri'" } elseif ($ResourceGroup) { $filter += " and resourceGroupName eq '$ResourceGroup'" }
     "https://management.azure.com/subscriptions/$SubscriptionId/providers/Microsoft.Insights/eventtypes/management/values?api-version=2015-04-01" +
-        "&`$filter=$([uri]::EscapeDataString($filter))&`$select=$([uri]::EscapeDataString('eventTimestamp,operationName,resourceId,status,caller,correlationId'))"
+        "&`$filter=$([uri]::EscapeDataString($filter))&`$select=$([uri]::EscapeDataString('eventDataId,eventTimestamp,operationName,resourceId,status,caller,correlationId'))"
+}
+# The top-level resource above a child or extension resource id; '' for a top-level resource, a resource group or a subscription
+function Get-ParentResourceId([string]$Id) {
+    if ("$Id".TrimEnd('/') -match '^(/subscriptions/[^/]+/resourceGroups/[^/]+/providers/[^/]+/[^/]+/[^/]+)/.+$') { return $Matches[1] }
+    return ''
+}
+# One key per event, so an event returned by two overlapping queries (a VNet and one of its subnets) counts once
+function Get-EventKey($Entry) {
+    if ("$($Entry.eventDataId)".Trim()) { return "$($Entry.eventDataId)".Trim().ToLowerInvariant() }
+    return "$(Format-EventTime $Entry.eventTimestamp)|$("$($Entry.operationName.value)".Trim().ToLowerInvariant())|$("$($Entry.resourceId)".Trim().TrimEnd('/').ToLowerInvariant())|$("$($Entry.correlationId)".Trim().ToLowerInvariant())|$("$($Entry.status.value)".Trim().ToLowerInvariant())"
 }
 # Activity Log timestamps as sortable UTC text (ConvertFrom-Json may already have turned them into DateTime values)
 function Format-EventTime($Value) {
@@ -970,15 +994,106 @@ function Get-ResourceGroupKey([string]$Id) {
     if ("$Id" -match '^/subscriptions/([^/]+)/resourceGroups/([^/]+)') { return "$($Matches[1])|$($Matches[2])".ToLowerInvariant() }
     return ''
 }
-$activityCache = @{}   # 'sub|rg' -> @{ ok; events }
+$activityCache = @{}        # 'sub|rg' -> @{ ok; events }: whole resource groups
+$resourceEventCache = @{}   # lower-case resource id -> @{ ok; events }: one resource and its child resources
 function Get-ResourceGroupEvents([string]$Key) {
     if (-not $activityCache.ContainsKey($Key)) {
         $sub, $rg = $Key -split '\|', 2
+        Write-Host "    reading the Activity Log of resource group $rg since $($changesFrom.ToString('yyyy-MM-dd')), every event of every category (slow in a busy group)..."
         $before = $script:failures.Count
-        $events = @(Get-Paged (Get-ActivityLogUrl $sub $rg $changesFrom $changesTo))
+        $events = @(Get-Paged (Get-ActivityLogUrl $sub $rg $changesFrom $changesTo) -Label "resource group $rg")
         $activityCache[$Key] = [pscustomobject]@{ ok = ($script:failures.Count -eq $before); events = $events }
     }
     $activityCache[$Key]
+}
+function Get-ResourceEvents([string]$Id) {
+    $k = "$Id".Trim().TrimEnd('/').ToLowerInvariant()
+    if (-not $resourceEventCache.ContainsKey($k)) {
+        $before = $script:failures.Count
+        $events = @(Get-Paged (Get-ActivityLogUrl (Get-SubOfId $Id) '' $changesFrom $changesTo -ResourceUri "$Id".Trim().TrimEnd('/')) -Label (Get-ResourceName $Id))
+        $resourceEventCache[$k] = [pscustomobject]@{ ok = ($script:failures.Count -eq $before); events = $events }
+    }
+    $resourceEventCache[$k]
+}
+# Microsoft documents the resource-scoped query but not whether it returns the resource's child resources, which is
+# where the changes that matter are recorded: an NSG's rules, a firewall policy's rule collection groups, a Front Door
+# profile's routes. The first instance read in a subscription settles it: one event on a child resource is taken from
+# the first pages of the subscription's log and its parent is queried, in another letter case than the event uses,
+# since callers record the same resource id in varying case. If the child event comes back, every watched resource is
+# read with its own query; if not, or if no child event is there to check with, whole resource groups are read as
+# before. A verdict holds for the run; without one, the next subscription is tried.
+$script:activityScope = ''       # 'resource' or 'group' once settled
+$script:activityProbed = @{}     # subscriptions checked without a verdict
+$script:activityCheckLog = @()   # what each check found, in order, for the report
+$script:activityReads = @{ resource = 0; group = 0 }   # instances read each way
+function Resolve-ActivityScope([string]$SubscriptionId) {
+    if ($script:activityScope -or $script:activityProbed.ContainsKey($SubscriptionId)) { return $script:activityScope }
+    $script:activityProbed[$SubscriptionId] = $true
+    $child = $null   # an NSG rule first, then any nested resource, then an extension resource
+    $before = $script:failures.Count
+    $sample = @(Get-Paged (Get-ActivityLogUrl $SubscriptionId '' $changesFrom $changesTo) -MaxPages 3)
+    if ($script:failures.Count -gt $before) {
+        Set-CheckFailureNote $before
+        $script:activityCheckLog += "the first pages of subscription $SubscriptionId could not be read (see failed-calls.csv)"
+        Write-Host "  Activity Log: the first pages of subscription $SubscriptionId could not be read, so resource-scoped queries could not be checked there (see failed-calls.csv); reading whole resource groups"
+        return ''
+    }
+    foreach ($e in $sample) {
+        $rid = "$($e.resourceId)".Trim().TrimEnd('/')
+        $parent = Get-ParentResourceId $rid
+        if (-not $parent) { continue }
+        $rank = if ($rid -match '/networkSecurityGroups/[^/]+/securityRules/[^/]+$') { 0 } elseif ($rid.Substring($parent.Length) -notmatch '^/providers/') { 1 } else { 2 }
+        if ($null -eq $child -or $rank -lt $child.rank) { $child = @{ rank = $rank; id = $rid; parent = $parent } }
+        if ($rank -eq 0) { break }
+    }
+    if ($null -eq $child) {
+        $script:activityCheckLog += "subscription $SubscriptionId`: no child-resource event in its first pages"
+        Write-Host "  Activity Log: no child-resource event in the first pages of subscription $SubscriptionId to check resource-scoped queries with; reading whole resource groups"
+        return ''
+    }
+    $variant = if ($child.parent -cne $child.parent.ToLowerInvariant()) { $child.parent.ToLowerInvariant() } else { $child.parent.ToUpperInvariant() }
+    $pair = "$(Get-ResourceName $child.parent)/$(Get-ResourceName $child.id)"
+    # The child event is among the newest three pages of the subscription's log, so it is among the first pages of its
+    # parent's (newest first either way): a bounded read, kept out of the cache because it may stop short
+    $before = $script:failures.Count
+    $answer = @(Get-Paged (Get-ActivityLogUrl (Get-SubOfId $variant) '' $changesFrom $changesTo -ResourceUri $variant) -MaxPages 5)
+    if ($script:failures.Count -gt $before) {
+        Set-CheckFailureNote $before
+        $script:activityCheckLog += "the check query on $pair failed (see failed-calls.csv)"
+        Write-Host "  Activity Log: the check query on $pair failed (see failed-calls.csv); reading whole resource groups"
+        return ''
+    }
+    if (@($answer | Where-Object { "$($_.resourceId)".Trim().TrimEnd('/') -ieq $child.id }).Count) {
+        $script:activityScope = 'resource'
+        $script:activityCheckLog += "Azure confirmed on $pair that a resource-scoped query returns child resources"
+        Write-Host "  Activity Log: a resource-scoped query returns child resources (checked on $pair); reading each watched resource with its own query"
+    } else {
+        $script:activityScope = 'group'
+        $script:activityCheckLog += "a resource-scoped query for $(Get-ResourceName $child.parent), asked in another letter case, did not return its child $(Get-ResourceName $child.id)"
+        Write-Host "  Activity Log: a resource-scoped query for $(Get-ResourceName $child.parent), asked in another letter case, did not return its child $(Get-ResourceName $child.id); reading whole resource groups, which is slow in a busy group"
+    }
+    return $script:activityScope
+}
+# The instance's subscription first, then those of its watched resources (a hub subscription holding the NSGs and front
+# ends is often the busier one, with a child-resource event at hand), until the check reaches a verdict
+function Resolve-InstanceActivityScope([string]$SubscriptionId, [string[]]$Ids) {
+    $scope = ''
+    foreach ($sub in @(@("$SubscriptionId".ToLowerInvariant()) + @($Ids | ForEach-Object { Get-SubOfId $_ }) | Where-Object { $_ } | Select-Object -Unique)) {
+        $scope = Resolve-ActivityScope $sub
+        if ($scope) { break }
+    }
+    $scope
+}
+# A failed check query leaves the results complete, since whole resource groups are read instead: its row in failed-calls.csv says so
+function Set-CheckFailureNote([int]$From) {
+    foreach ($f in @($script:failures | Select-Object -Skip $From)) { $f.error = "check query, results unaffected (whole resource groups were read instead): $($f.error)" }
+}
+function Get-ActivityReadNote {
+    $r = [int]$script:activityReads.resource; $g = [int]$script:activityReads.group
+    $why = if (@($script:activityCheckLog).Count) { ' (' + (@($script:activityCheckLog) -join '; ') + ')' } else { '' }
+    if ($r -and $g) { return "The log was read per watched resource for $r instance(s) and per resource group for $g analysed before the check reached a verdict$why." }
+    if ($r) { return "The log was read per watched resource$why." }
+    return "The log was read per resource group$why."
 }
 
 # =====================================================================================================
@@ -1337,7 +1452,7 @@ foreach ($a in $apim) {
     $mineP = @($pathways | Where-Object { $_.apim -eq $a.name -and $_.subscriptionId -eq $a.subscriptionId })
 
     # ---- Change history since -ChangesSince (Activity Log) ----
-    $changes = ''
+    $changes = ''; $changesRead = ''
     if (-not $SkipChangeHistory) {
         $watched = @(); $watchedExact = @()
         # The instance's own subnets, plus the gateway subnet of each Application Gateway in front of it: its NSG decides that pathway's source class
@@ -1359,12 +1474,31 @@ foreach ($a in $apim) {
         foreach ($k in @($wafUse.Keys)) { if ($k -notlike '*|inline' -and $wafUse[$k].Contains("$($a.name)")) { $watched += $k } }
         $watched = @($watched | Where-Object { $_ } | ForEach-Object { "$_".TrimEnd('/').ToLowerInvariant() } | Sort-Object -Unique)
         $watchedExact = @($watchedExact | Where-Object { $_ } | ForEach-Object { "$_".TrimEnd('/').ToLowerInvariant() } | Sort-Object -Unique)
-        $rgKeys = @(@("$($a.id)") + $watched + $watchedExact | ForEach-Object { Get-ResourceGroupKey $_ } | Where-Object { $_ } | Sort-Object -Unique)
         $found = @(); $unread = @()
-        foreach ($rk in $rgKeys) {
-            $res = Get-ResourceGroupEvents $rk
-            if (-not $res.ok) { $unread += ($rk -split '\|')[1]; continue }
-            $found += @($res.events | Where-Object { Test-IngressChange $_ "$($a.id)" $watched $watchedExact })
+        $scope = Resolve-InstanceActivityScope "$($a.subscriptionId)" ($watched + $watchedExact)
+        $changesRead = if ($scope -eq 'resource') { 'per resource' } else { 'per resource group' }
+        $script:activityReads[$(if ($scope -eq 'resource') { 'resource' } else { 'group' })]++
+        if ($scope -eq 'resource') {
+            # One query for the instance and one per watched resource, each answered with the resource and its child resources
+            $seenEvents = @{}
+            foreach ($id in @(@("$($a.id)".TrimEnd('/').ToLowerInvariant()) + $watched + $watchedExact | Sort-Object -Unique)) {
+                $res = Get-ResourceEvents $id
+                if (-not $res.ok) { $unread += (Get-ResourceName $id); continue }
+                foreach ($e in @($res.events)) {
+                    $k = Get-EventKey $e
+                    if ($seenEvents.ContainsKey($k)) { continue }
+                    $seenEvents[$k] = $true
+                    if (Test-IngressChange $e "$($a.id)" $watched $watchedExact) { $found += $e }
+                }
+            }
+        } else {
+            # Whole resource groups, every event of every category (see Resolve-ActivityScope)
+            $rgKeys = @(@("$($a.id)") + $watched + $watchedExact | ForEach-Object { Get-ResourceGroupKey $_ } | Where-Object { $_ } | Sort-Object -Unique)
+            foreach ($rk in $rgKeys) {
+                $res = Get-ResourceGroupEvents $rk
+                if (-not $res.ok) { $unread += ($rk -split '\|')[1]; continue }
+                $found += @($res.events | Where-Object { Test-IngressChange $_ "$($a.id)" $watched $watchedExact })
+            }
         }
         $found = @(Select-UniqueChange $found | Sort-Object { Format-EventTime $_.eventTimestamp })
         foreach ($e in $found) {
@@ -1393,7 +1527,8 @@ foreach ($a in $apim) {
         ipFilter = $(if ($pol -and $pol.ipFilterAction) { "$($pol.ipFilterAction) ($($pol.ipFilterClass))$(if ($pol.ipFilterConditional) { ' conditional' })" } elseif ($SkipPolicy) { 'not read' } else { 'none' })
         fdidCheck = $(if ($pol) { $pol.fdidCheck } else { '' })
         directMgmtApi = $(if ($flags) { $flags.directMgmtApi } else { '' }); gitAccess = $(if ($flags) { $flags.gitAccess } else { '' })
-        gatewayPatch = $patch; changesSince = $(if ($SkipChangeHistory) { 'not read (-SkipChangeHistory)' } else { $changes }); scope = $sc.reason; basis = $reach.basis
+        gatewayPatch = $patch; changesSince = $(if ($SkipChangeHistory) { 'not read (-SkipChangeHistory)' } else { $changes })
+        changesRead = $(if ($SkipChangeHistory) { 'not read' } else { $changesRead }); scope = $sc.reason; basis = $reach.basis
     }
 }
 
@@ -1401,7 +1536,9 @@ foreach ($a in $apim) {
 # Output: CSVs, Markdown report, console summary
 # =====================================================================================================
 $script:failures | Export-Csv (Join-Path $OutDir 'failed-calls.csv')
-if ($script:failures.Count) { Write-Warning "$($script:failures.Count) API call(s) failed - see failed-calls.csv (results for those resources are incomplete)" }
+$realFailures = @($script:failures | Where-Object { "$($_.error)" -notlike 'check query, results unaffected*' })
+if ($realFailures.Count) { Write-Warning "$($realFailures.Count) API call(s) failed - see failed-calls.csv (results for those resources are incomplete)" }
+elseif ($script:failures.Count) { Write-Host "$($script:failures.Count) Activity Log check query(ies) failed - see failed-calls.csv (results unaffected: whole resource groups were read instead)" }
 $summary | Export-Csv (Join-Path $OutDir 'ingress-summary.csv')
 $pathwaysOut = @($pathways | Sort-Object apim, @{ Expression = 'severity'; Descending = $true }, pathway |
     Select-Object apim, subscriptionId, pathway, via, endpoint, frontend, port, source, sourceClass, severity, wafVerdict, wafPolicy, wafNotes, bypassable, detail, viaId)
@@ -1466,7 +1603,7 @@ hostnames answer on 443. This report shows who on the internet can reach them, t
 
 $(ConvertTo-MdTable ($summary | Sort-Object @{ Expression = { switch ($_.ingressStatus) { 'OPEN' { 0 } 'BROAD' { 1 } 'UNCHECKED' { 2 } 'FILTERED' { 3 } default { 4 } } } }, apim) @('ingressStatus','apim','sku','vnetType','publicAccess','privateEndpoints','managementReach','gatewayReach','nsg3443','nsg443','wafVerdicts','wafBypassable','ipFilter','fdidCheck','directMgmtApi','gitAccess','gatewayPatch','changesSince'))
 
-$(if (-not $SkipChangeHistory) { "## Changes since $($changesFrom.ToString('yyyy-MM-dd'))`n`nEverything above is today's configuration. These successful writes, deletes and network configuration updates in the Activity Log touched an instance (service settings, private endpoint connections, global policy, tenant access), its subnets, their VNets or NSGs, or a front end that reaches it (with its gateway subnet's NSG, the firewall policy chain and IP groups, and the WAF policies). Extension resources such as diagnostic settings, tags, locks and role assignments do not count. An instance listed here may have been more exposed during the incident than the tables above show: check what each change did before relying on its status. Details, including the caller, are in network-changes.csv.`n`n" + (ConvertTo-MdTable $changeRows @('apim','time','operation','resource','caller')) + $(if ($changeUnknown.Count) { "`n`nActivity Log not readable (no evidence either way): $(($changeUnknown | ForEach-Object { $_.apim }) -join ', '). See failed-calls.csv." }) })
+$(if (-not $SkipChangeHistory) { "## Changes since $($changesFrom.ToString('yyyy-MM-dd'))`n`nEverything above is today's configuration. These successful writes, deletes and network configuration updates in the Activity Log touched an instance (service settings, private endpoint connections, global policy, tenant access), its subnets, their VNets or NSGs, or a front end that reaches it (with its gateway subnet's NSG, the firewall policy chain and IP groups, and the WAF policies). Extension resources such as diagnostic settings, tags, locks and role assignments do not count. An instance listed here may have been more exposed during the incident than the tables above show: check what each change did before relying on its status. Details, including the caller, are in network-changes.csv. $(Get-ActivityReadNote)`n`n" + (ConvertTo-MdTable $changeRows @('apim','time','operation','resource','caller')) + $(if ($changeUnknown.Count) { "`n`nActivity Log not readable (no evidence either way): $(($changeUnknown | ForEach-Object { $_.apim }) -join ', '). See failed-calls.csv." }) })
 
 ## Permissive pathways
 
