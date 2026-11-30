@@ -17,8 +17,9 @@ the tier rule), validated as in the audit and analysis scripts; otherwise the sh
 unrecognized SKU for review. -AllInstances analyses every instance you can see.
 
 Current state vs. the exposure window: everything above is today's configuration. The Activity Log is read for
-changes since -ChangesSince (default 1 Nov 2026) to the instance, its subnets and NSGs, and the front ends and WAF
-policies that reach it, so an instance that was locked down after the incident is flagged rather than looking safe.
+changes since -ChangesSince (default 1 Nov 2026) to the instance, its subnets (and their VNets) and NSGs, and the
+front ends, gateway-subnet NSGs, firewall policy chains, IP groups and WAF policies that reach it, so an instance
+that was locked down after the incident is flagged rather than looking safe.
 
 Author:  Tim Kidd (ingress analysis), building on the APIM incident tools by Mathias Haas, Fidelity Consulting AB
 License: MIT (see LICENSE). Provided as is, without warranty.
@@ -70,6 +71,7 @@ function Get-RetryAfterSeconds($Response) {
 }
 # A dropped or reset connection, a DNS hiccup or a timeout: no HTTP status, worth another try
 function Test-TransportError($Exception) {
+    try { if ($null -ne $Exception.Response) { return $false } } catch { }   # an HTTP answer, however bad, is not a transport failure
     $names = 'System.Net.Http.HttpRequestException', 'System.IO.IOException', 'System.Net.Sockets.SocketException', 'System.TimeoutException', 'System.Threading.Tasks.TaskCanceledException'
     for ($e = $Exception; $e; $e = $e.InnerException) {
         for ($t = $e.GetType(); $t; $t = $t.BaseType) {
@@ -84,11 +86,12 @@ function Test-TransportError($Exception) {
 # backoffs run out before the window resets. Server errors and transport errors back off 2, 4, 8, 16, 32 seconds.
 function Get-RetryDelay($Exception, [int]$Code, [int]$Try, [int]$MaxTries = 6) {
     if ($Try -ge $MaxTries) { return $null }
-    if ($Code -eq 429) {
+    if ($Code -eq 429 -or $Code -ge 500) {
+        # Retry-After is honoured whenever the server sends it (clamped to 1..120 seconds)
         $after = Get-RetryAfterSeconds $(try { $Exception.Response } catch { $null })
         if ($null -ne $after) { return [int][Math]::Min([Math]::Max($after, 1), 120) }
-        return [int][Math]::Min(5 * [Math]::Pow(2, $Try - 1), 60)
     }
+    if ($Code -eq 429) { return [int][Math]::Min(5 * [Math]::Pow(2, $Try - 1), 60) }
     if ($Code -ge 500 -or ($Code -eq 0 -and (Test-TransportError $Exception))) { return [int][Math]::Pow(2, $Try) }
     return $null
 }
@@ -101,7 +104,8 @@ function Invoke-Arm([string]$Method, [string]$Url, $Body) {
         return [pscustomobject]@{ ok = $false; error = "refused: not an https://management.azure.com URL, the token is not sent there ($Url)" }
     }
     for ($try = 1; ; $try++) {
-        $p = @{ Method = $Method; Uri = $Url; Headers = @{ Authorization = "Bearer $(Get-ArmToken)" } }
+        # A bounded timeout: a stalled connection is retried as a transport error instead of hanging the run
+        $p = @{ Method = $Method; Uri = $Url; Headers = @{ Authorization = "Bearer $(Get-ArmToken)" }; TimeoutSec = 180 }
         if ($null -ne $Body) { $p.Body = ($Body | ConvertTo-Json -Depth 10 -Compress); $p.ContentType = 'application/json' }
         try { return [pscustomobject]@{ ok = $true; data = (Invoke-RestMethod @p) } }
         catch {
@@ -144,7 +148,7 @@ $script:apiFallbacks = @(
 )
 function Invoke-ArmGet([string]$Url) {
     $res = Invoke-Arm GET $Url
-    if (-not $res.ok -and $res.error -match 'api-version|InvalidApiVersion|NoRegisteredProviderFound|InvalidResourceType') {
+    if (-not $res.ok -and $res.error -notlike 'refused:*' -and $res.error -match 'api-version|InvalidApiVersion|NoRegisteredProviderFound|InvalidResourceType') {
         foreach ($f in $script:apiFallbacks) {
             if ($Url -match "/providers/$($f.provider)/" -and $Url -match "api-version=$($f.version)") {
                 $retry = Invoke-Arm GET ($Url -replace "api-version=$($f.version)", "api-version=$($f.fallback)")
@@ -707,6 +711,16 @@ function Get-IngressStatus($Pathways, [bool]$Unchecked) {
 # =====================================================================================================
 $base = 'https://management.azure.com'
 $netApi = 'api-version=2024-05-01'; $cdnApi = 'api-version=2026-10-01'; $apimApi = 'api-version=2024-05-01'
+# -ChangesSince is checked here, before the first Azure call, so a wrong date fails at once
+$changesFrom = ConvertTo-UtcDate $ChangesSince
+$changesTo = [datetime]::UtcNow
+if (-not $SkipChangeHistory) {
+    if ($changesFrom -ge $changesTo) { throw 'ChangesSince must be in the past.' }
+    if ($changesFrom -lt $changesTo.AddDays(-89)) {
+        Write-Warning "The Activity Log keeps 90 days; reading changes from $($changesTo.AddDays(-89).ToString('yyyy-MM-dd')) instead of $($changesFrom.ToString('yyyy-MM-dd'))."
+        $changesFrom = $changesTo.AddDays(-89)
+    }
+}
 # One tenant per run (Get-EnabledSubscription in Apim-Helpers.ps1): only that tenant's enabled subscriptions are read and
 # the rest are listed and skipped. Pass -TenantId <id> after `az login --tenant <id>` to read another tenant.
 $script:tenantId = Get-AzTenantId $TenantId
@@ -854,8 +868,9 @@ function Get-UrlHost([string]$Url) {
 # deployment every region's own gateway (gatewayRegionalUrl) is probed as well: regions can run different builds.
 # A region whose gateway is disabled is listed but not probed.
 function Get-GatewayProbeTargets($Apim) {
-    $rows = @([pscustomobject]@{ region = "$($Apim.location) (default hostname)"; host = "$($Apim.name).azure-api.net"; disabled = $false })
     $extra = @(Expand-Json $Apim.additionalLocations | Where-Object { $_ })
+    # The default hostname of a multi-region instance answers from the nearest region, so it is not labelled with one
+    $rows = @([pscustomobject]@{ region = $(if ($extra.Count) { 'nearest region (default hostname)' } else { "$($Apim.location) (default hostname)" }); host = "$($Apim.name).azure-api.net"; disabled = $false })
     if ($extra.Count) {
         $rows += [pscustomobject]@{ region = "$($Apim.location)"; host = (Get-UrlHost "$($Apim.gatewayRegionalUrl)"); disabled = ("$($Apim.disableGateway)" -ieq 'true') }
         foreach ($l in $extra) {
@@ -878,13 +893,17 @@ function Get-PatchSummary([string[]]$Statuses) {
 
 # ---- Change history: was the configuration different during the exposure window? ----
 # Does an Activity Log event change how the instance can be reached? Only successful writes and deletes count.
-# $Watched: the instance's subnets and NSGs and the front ends and WAF policies that reach it; the resource and all its
-# children count (an NSG rule is a child of the NSG). For the instance itself only the service, its private endpoint
-# connections, the global policy (ip-filter / X-Azure-FDID) and the tenant access settings (direct management API, Git)
-# count: API, product and other content deployments do not change ingress.
-# APIM's own change records (operation names in capitals, no caller) carry the service itself as resourceId, also for
-# a change to an API, a subscription or a named value. So for the instance the operation decides, not the resourceId.
-function Test-IngressChange($Entry, [string]$ApimId, [string[]]$Watched) {
+# $Watched: the instance's subnets and NSGs, the front ends and WAF policies that reach it, the gateway subnet's NSG,
+# firewall policy chains and IP groups; the resource and its children count (an NSG rule is a child of the NSG), but
+# not the extension resources under it (diagnostic settings, tags, locks, role assignments: '<resource>/providers/...').
+# $WatchedExact: the resource itself only. A VNet write re-deploys its subnets, so the VNet of the APIM subnet is
+# watched, but a change to another subnet of that VNet is not an ingress change.
+# For the instance itself only the service, its private endpoint connections, the global policy (ip-filter /
+# X-Azure-FDID) and the tenant access settings (direct management API, Git) count: API, product and other content
+# deployments do not change ingress. APIM's own change records (operation names in capitals, no caller) carry the
+# service itself as resourceId, also for a change to an API, a subscription or a named value. So for the instance the
+# operation decides, not the resourceId.
+function Test-IngressChange($Entry, [string]$ApimId, [string[]]$Watched, [string[]]$WatchedExact = @()) {
     if ("$($Entry.status.value)" -ine 'Succeeded') { return $false }
     $op = "$($Entry.operationName.value)".Trim().ToLowerInvariant()
     if ($op -notmatch '/(write|delete)$' -and $op -notmatch '/applynetworkconfigurationupdates/action$') { return $false }
@@ -897,26 +916,42 @@ function Test-IngressChange($Entry, [string]$ApimId, [string[]]$Watched) {
     }
     foreach ($w in @($Watched | Where-Object { $_ })) {
         $wl = "$w".Trim().TrimEnd('/').ToLowerInvariant()
-        if ($rid -eq $wl -or $rid.StartsWith("$wl/")) { return $true }
+        if ($rid -eq $wl) { return $true }
+        if ($rid.StartsWith("$wl/") -and -not $rid.StartsWith("$wl/providers/")) { return $true }
+    }
+    foreach ($w in @($WatchedExact | Where-Object { $_ })) {
+        if ($rid -eq "$w".Trim().TrimEnd('/').ToLowerInvariant()) { return $true }
     }
     return $false
 }
-# One change can appear twice: Azure Resource Manager's record (mixed case, with a caller) and APIM's own (capitals,
-# no caller, the service as resourceId), sharing a correlationId. Keep one per correlationId and operation, preferring
-# the record that names a caller and the more specific resourceId. Events without a correlationId are all kept.
+# One change can appear twice: Azure Resource Manager's record (mixed case, with a caller, the changed resource as
+# resourceId) and APIM's own (capitals, no caller, the service as resourceId), sharing a correlationId. APIM's copy is
+# dropped when a Resource Manager record with the same correlationId and operation exists. Every Resource Manager
+# record is kept: one deployment writes several rules or subnets under one correlationId, and each is a change.
+# Exact duplicates (same correlationId, operation and resource) count once. Events without a correlationId are all kept.
 function Select-UniqueChange($Entries) {
-    $byKey = [ordered]@{}; $rest = @()
-    foreach ($e in @($Entries)) {
+    $all = @($Entries | Where-Object { $_ })
+    $keep = @(); $armPairs = @{}; $seen = @{}
+    $keyOf = { param($e) "$("$($e.correlationId)".Trim().ToLowerInvariant())|$("$($e.operationName.value)".Trim().ToLowerInvariant())" }
+    foreach ($e in @($all | Where-Object { "$($_.caller)".Trim() })) {
         $cid = "$($e.correlationId)".Trim()
-        if (-not $cid) { $rest += $e; continue }
-        $k = "$($cid.ToLowerInvariant())|$("$($e.operationName.value)".Trim().ToLowerInvariant())"
-        $cur = $byKey[$k]
-        if (-not $cur) { $byKey[$k] = $e; continue }
-        $better = (-not "$($cur.caller)".Trim() -and "$($e.caller)".Trim()) -or
-                  ("$($cur.caller)".Trim() -eq "$($e.caller)".Trim() -and "$($e.resourceId)".Length -gt "$($cur.resourceId)".Length)
-        if ($better) { $byKey[$k] = $e }
+        $k = "$(& $keyOf $e)|$("$($e.resourceId)".Trim().TrimEnd('/').ToLowerInvariant())"
+        if ($cid) {
+            if ($seen.ContainsKey($k)) { continue }
+            $seen[$k] = $true; $armPairs[(& $keyOf $e)] = $true
+        }
+        $keep += $e
     }
-    @($byKey.Values) + $rest
+    foreach ($e in @($all | Where-Object { -not "$($_.caller)".Trim() })) {
+        $cid = "$($e.correlationId)".Trim()
+        $k = "$(& $keyOf $e)|$("$($e.resourceId)".Trim().TrimEnd('/').ToLowerInvariant())"
+        if ($cid) {
+            if ($armPairs.ContainsKey((& $keyOf $e)) -or $seen.ContainsKey($k)) { continue }
+            $seen[$k] = $true
+        }
+        $keep += $e
+    }
+    $keep
 }
 # Activity Log query for one resource group (the API filters by resource group, not by a resource and its children)
 function Get-ActivityLogUrl([string]$SubscriptionId, [string]$ResourceGroup, [datetime]$From, [datetime]$To) {
@@ -935,15 +970,6 @@ function Get-ResourceGroupKey([string]$Id) {
     if ("$Id" -match '^/subscriptions/([^/]+)/resourceGroups/([^/]+)') { return "$($Matches[1])|$($Matches[2])".ToLowerInvariant() }
     return ''
 }
-$changesFrom = ConvertTo-UtcDate $ChangesSince
-$changesTo = [datetime]::UtcNow
-if (-not $SkipChangeHistory) {
-    if ($changesFrom -ge $changesTo) { throw 'ChangesSince must be in the past.' }
-    if ($changesFrom -lt $changesTo.AddDays(-89)) {
-        Write-Warning "The Activity Log keeps 90 days; reading changes from $($changesTo.AddDays(-89).ToString('yyyy-MM-dd')) instead of $($changesFrom.ToString('yyyy-MM-dd'))."
-        $changesFrom = $changesTo.AddDays(-89)
-    }
-}
 $activityCache = @{}   # 'sub|rg' -> @{ ok; events }
 function Get-ResourceGroupEvents([string]$Key) {
     if (-not $activityCache.ContainsKey($Key)) {
@@ -960,6 +986,7 @@ function Get-ResourceGroupEvents([string]$Key) {
 # =====================================================================================================
 $nsgRows = @(); $pathways = @(); $policyRows = @(); $summary = @(); $patchRows = @(); $changeRows = @()
 $wafCache = @{}; $wafUse = @{}
+$agwWatch = @{}; $fwWatch = @{}   # per gateway / firewall: the resources the change history must watch for its pathways
 function New-UnknownWaf([string]$PolicyId, [string]$Kind) {
     [pscustomobject]@{ policyId = $PolicyId; policy = (Get-ResourceName $PolicyId); kind = $Kind; state = 'unknown'; mode = ''; verdict = 'UNKNOWN (policy not visible)'
         requestBodyCheck = ''; managedRuleSets = ''; disabledRules = ''; disabledRuleGroups = ''; weakenedRules = ''; exclusions = ''; customRules = ''; permissiveAllows = ''
@@ -1112,6 +1139,7 @@ foreach ($a in $apim) {
         $agwSn = if ($agwSubnetId) { $subnets[$agwSubnetId.ToLower()] } else { $null }
         $agwNsg = if ($agwSn -and $agwSn.nsgId) { $nsgs[$agwSn.nsgId.ToLower()] } else { $null }
         $agwRules = if ($agwNsg) { @(Get-NsgRules $agwNsg) } else { @() }
+        $agwWatch["$($gw.id)".ToLower()] = @{ subnet = $agwSubnetId; nsg = $(if ($agwSn) { "$($agwSn.nsgId)" } else { '' }) }
         foreach ($rr in @($gp.requestRoutingRules | Where-Object { $_ })) {
             $rp = $rr.properties
             $hits = @()
@@ -1252,6 +1280,8 @@ foreach ($a in $apim) {
             foreach ($nr in @($fwPolicyNat[$polId.ToLower()])) { $natRules += [pscustomobject]@{ collection = "$(Get-ResourceName $polId)/$($nr.collection)"; rule = $nr.rule } }
             $polId = if ($fwPolicyById.ContainsKey($polId.ToLower())) { "$($fwPolicyById[$polId.ToLower()].basePolicyId)" } else { '' }
         }
+        # For the change history: the whole policy chain and the IP groups the DNAT rules refer to
+        $fwWatch["$($fw.id)".ToLower()] = @($seen.Keys) + @($natRules | ForEach-Object { @($_.rule.sourceIpGroups | ForEach-Object { "$_" } | Where-Object { $_ }) })
         foreach ($n in $natRules) {
             $r = $n.rule
             $ep = Resolve-ApimTarget "$($r.translatedAddress)" $hosts $ips
@@ -1309,28 +1339,32 @@ foreach ($a in $apim) {
     # ---- Change history since -ChangesSince (Activity Log) ----
     $changes = ''
     if (-not $SkipChangeHistory) {
-        $watched = @()
-        foreach ($loc in $locations) {
-            if (-not $loc.subnetId) { continue }
-            $watched += "$($loc.subnetId)"
-            $sn = $subnets["$($loc.subnetId)".ToLower()]
+        $watched = @(); $watchedExact = @()
+        # The instance's own subnets, plus the gateway subnet of each Application Gateway in front of it: its NSG decides that pathway's source class
+        $subnetIds = @($locations | ForEach-Object { "$($_.subnetId)" } | Where-Object { $_ })
+        foreach ($p in @($mineP | Where-Object { $_.pathway -eq 'Application Gateway' })) {
+            $w = $agwWatch["$($p.viaId)".ToLower()]
+            if ($w -and $w.subnet) { $subnetIds += "$($w.subnet)" }
+        }
+        foreach ($sid in @($subnetIds | Sort-Object -Unique)) {
+            $watched += $sid
+            $watchedExact += ($sid -replace '/subnets/[^/]+$', '')   # a write to the VNet re-deploys its subnets
+            $sn = $subnets["$sid".ToLower()]
             if ($sn -and $sn.nsgId) { $watched += "$($sn.nsgId)" }
         }
         foreach ($p in @($mineP | Where-Object { $_.pathway -in 'Application Gateway', 'Front Door', 'Front Door (classic)', 'Azure Firewall DNAT', 'private endpoint' })) {
             $watched += "$($p.viaId)"
-            if ($p.pathway -eq 'Azure Firewall DNAT') {
-                $fwPol = "$(($firewalls | Where-Object { "$($_.id)" -ieq "$($p.viaId)" } | Select-Object -First 1).properties.firewallPolicy.id)"
-                if ($fwPol) { $watched += $fwPol }
-            }
+            if ($p.pathway -eq 'Azure Firewall DNAT') { $watched += @($fwWatch["$($p.viaId)".ToLower()]) }   # the policy chain and the IP groups its DNAT rules use
         }
         foreach ($k in @($wafUse.Keys)) { if ($k -notlike '*|inline' -and $wafUse[$k].Contains("$($a.name)")) { $watched += $k } }
         $watched = @($watched | Where-Object { $_ } | ForEach-Object { "$_".TrimEnd('/').ToLowerInvariant() } | Sort-Object -Unique)
-        $rgKeys = @(@("$($a.id)") + $watched | ForEach-Object { Get-ResourceGroupKey $_ } | Where-Object { $_ } | Sort-Object -Unique)
+        $watchedExact = @($watchedExact | Where-Object { $_ } | ForEach-Object { "$_".TrimEnd('/').ToLowerInvariant() } | Sort-Object -Unique)
+        $rgKeys = @(@("$($a.id)") + $watched + $watchedExact | ForEach-Object { Get-ResourceGroupKey $_ } | Where-Object { $_ } | Sort-Object -Unique)
         $found = @(); $unread = @()
         foreach ($rk in $rgKeys) {
             $res = Get-ResourceGroupEvents $rk
             if (-not $res.ok) { $unread += ($rk -split '\|')[1]; continue }
-            $found += @($res.events | Where-Object { Test-IngressChange $_ "$($a.id)" $watched })
+            $found += @($res.events | Where-Object { Test-IngressChange $_ "$($a.id)" $watched $watchedExact })
         }
         $found = @(Select-UniqueChange $found | Sort-Object { Format-EventTime $_.eventTimestamp })
         foreach ($e in $found) {
@@ -1432,7 +1466,7 @@ hostnames answer on 443. This report shows who on the internet can reach them, t
 
 $(ConvertTo-MdTable ($summary | Sort-Object @{ Expression = { switch ($_.ingressStatus) { 'OPEN' { 0 } 'BROAD' { 1 } 'UNCHECKED' { 2 } 'FILTERED' { 3 } default { 4 } } } }, apim) @('ingressStatus','apim','sku','vnetType','publicAccess','privateEndpoints','managementReach','gatewayReach','nsg3443','nsg443','wafVerdicts','wafBypassable','ipFilter','fdidCheck','directMgmtApi','gitAccess','gatewayPatch','changesSince'))
 
-$(if (-not $SkipChangeHistory) { "## Changes since $($changesFrom.ToString('yyyy-MM-dd'))`n`nEverything above is today's configuration. These successful writes and deletes in the Activity Log touched an instance (service settings, private endpoint connections, global policy, tenant access), its subnets or NSGs, or a front end or WAF policy that reaches it. An instance listed here may have been more exposed during the incident than the tables above show: check what each change did before relying on its status. Details, including the caller, are in network-changes.csv.`n`n" + (ConvertTo-MdTable $changeRows @('apim','time','operation','resource','caller')) + $(if ($changeUnknown.Count) { "`n`nActivity Log not readable (no evidence either way): $(($changeUnknown | ForEach-Object { $_.apim }) -join ', '). See failed-calls.csv." }) })
+$(if (-not $SkipChangeHistory) { "## Changes since $($changesFrom.ToString('yyyy-MM-dd'))`n`nEverything above is today's configuration. These successful writes, deletes and network configuration updates in the Activity Log touched an instance (service settings, private endpoint connections, global policy, tenant access), its subnets, their VNets or NSGs, or a front end that reaches it (with its gateway subnet's NSG, the firewall policy chain and IP groups, and the WAF policies). Extension resources such as diagnostic settings, tags, locks and role assignments do not count. An instance listed here may have been more exposed during the incident than the tables above show: check what each change did before relying on its status. Details, including the caller, are in network-changes.csv.`n`n" + (ConvertTo-MdTable $changeRows @('apim','time','operation','resource','caller')) + $(if ($changeUnknown.Count) { "`n`nActivity Log not readable (no evidence either way): $(($changeUnknown | ForEach-Object { $_.apim }) -join ', '). See failed-calls.csv." }) })
 
 ## Permissive pathways
 
@@ -1452,7 +1486,7 @@ $(ConvertTo-MdTable ($wafPolicyRows | Sort-Object kind, policy) @('policy','kind
 
 Custom rules are listed in waf-custom-rules.csv. A custom Allow rule for an open or broad source range skips the managed rules for most of the internet; a Block rule with a negated address match is an allowlist.
 
-$(if ($CheckGatewayPatch) { "## Gateway runtime patch level`n`nPer the Norwegian NSM advisory (20 Nov 2026): 0.52.x is patched from build 31936, 0.53.x from 31938; builds such as 0.52.4150.0 or 0.53.4608.0 are NSM's v2 / Consumption pattern, which was not vulnerable. The thresholds are applied to Classic tiers only; a v2 or Consumption instance is not probed. UNRECOGNISED means the answer fits neither rule for the instance's tier: verify with Microsoft. Multi-region instances are probed per region. Microsoft has not documented this endpoint; 'unknown' is not 'patched'.`n`n" + (ConvertTo-MdTable $patchRows @('apim','region','gateway','runtimeVersion','patchStatus','note')) })
+$(if ($CheckGatewayPatch) { "## Gateway runtime patch level`n`nPer the Norwegian NSM advisory (20 Nov 2026): 0.52.x is patched from build 31936, 0.53.x from 31938; builds such as 0.52.4150.0 or 0.53.4608.0 are NSM's v2 / Consumption pattern, which was not vulnerable. The thresholds are applied to Classic tiers (an unrecognized SKU is analysed like one); a v2 or Consumption instance is not probed. UNRECOGNISED means the answer fits neither rule for the instance's tier: verify with Microsoft. Multi-region instances are probed per region. Microsoft has not documented this endpoint; 'unknown' is not 'patched'.`n`n" + (ConvertTo-MdTable $patchRows @('apim','region','gateway','runtimeVersion','patchStatus','note')) })
 
 ## What to do with an OPEN or BROAD instance
 
@@ -1502,6 +1536,8 @@ Legend: OPEN      = the management endpoint (3443) or a 443 endpoint is reachabl
                     developer portal, Git and the management hostname.
         BYPASSABLE = a WAF fronts the gateway, but the instance also answers directly from the internet and neither checks
                     X-Azure-FDID nor filters source addresses, so the WAF can be skipped.
+        CHANGED    = the Activity Log holds successful writes since -ChangesSince to the instance, its subnets, NSGs, front
+                    ends or WAF policies: today's configuration may be tighter than during the exposure window (network-changes.csv).
 Output: ingress-summary.csv, ingress-pathways.csv, nsg-inbound-rules.csv, waf-policies.csv, waf-custom-rules.csv,
         apim-policy-controls.csv$(if ($CheckGatewayPatch) { ', gateway-patch-status.csv' })$(if (-not $SkipChangeHistory) { ', network-changes.csv' }), failed-calls.csv and ingress-report.md in $OutDir
 "@

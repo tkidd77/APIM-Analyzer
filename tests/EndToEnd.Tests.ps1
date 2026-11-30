@@ -83,9 +83,11 @@ BeforeAll {
     function Get-One([string]$Url) {
         if ($Url -match '/service/([^/]+)/policies/policy\?') {
             $name = $Matches[1]
+            # rawxml returns policy expressions unescaped, which does not parse: the script must ask for format=xml
+            if ($Url -notmatch '[?&]format=xml(&|$)') { throw "global policy must be requested as format=xml: $Url" }
             $p = $script:fixture.policies | Where-Object { $_.apim -eq $name } | Select-Object -First 1
             $xml = if ($p) { $p.xml } else { $script:fixture.defaultPolicyXml }
-            return [pscustomobject]@{ properties = [pscustomobject]@{ format = 'xml'; value = $xml } }
+            return [pscustomobject]@{ properties = [pscustomobject]@{ format = $(if ($p -and $p.format) { "$($p.format)" } else { 'xml' }); value = $xml } }
         }
         throw "unexpected ARM get: $Url"
     }
@@ -274,6 +276,19 @@ Describe 'End-to-end run: change history since the exposure window' {
         $rows[0].operation | Should -Be 'Microsoft.Network/networkSecurityGroups/securityRules/write'
         $rows[0].caller | Should -Be 'admin@contoso.test'
     }
+    It 'ignores a diagnostic setting written under that NSG' {
+        @($script:hist.changeRows | Where-Object { $_.resourceId -like '*diagnosticSettings*' }).Count | Should -Be 0
+    }
+    It 'keeps both rules a deployment wrote under one correlation ID' {
+        $script:hs['apim-external-broad'].changesSince | Should -BeLike 'CHANGED: 2 change(s)*'
+        @($script:hist.changeRows | Where-Object { $_.apim -eq 'apim-external-broad' -and $_.correlationId -eq 'c7' }).Count | Should -Be 2
+    }
+    It 'flags a rule change on the NSG of the Application Gateway subnet in front of the instance' {
+        $script:hs['apim-external-ref'].changesSince | Should -BeLike 'CHANGED: 1 change(s)*'
+        $rows = @($script:hist.changeRows | Where-Object apim -eq 'apim-external-ref')
+        $rows.Count | Should -Be 1
+        $rows[0].resourceId | Should -BeLike '*/networkSecurityGroups/nsg-agw/securityRules/*'
+    }
     It 'flags a service update on an instance without a VNet' {
         $script:hs['apim-none-open'].changesSince | Should -BeLike 'CHANGED: 1 change(s)*2026-11-19T14:00:00Z'
     }
@@ -282,7 +297,15 @@ Describe 'End-to-end run: change history since the exposure window' {
         ($script:hist.changeRows | Where-Object apim -eq 'apim-internal-locked').resource | Should -Be 'waffdprevention'
     }
     It 'ignores API deployments and failed writes' {
-        $script:hs['apim-external-ref'].changesSince | Should -Be 'no changes since 2026-11-01'
+        # apim-external-ref carries an API deployment and a failed NSG write in the fixture; only the gateway-subnet NSG rule counts
+        @($script:hist.changeRows | Where-Object { $_.apim -eq 'apim-external-ref' -and ($_.operation -like '*apis*' -or $_.resourceId -like '*nsg-apim-ext*') }).Count | Should -Be 0
+        $script:hs['apim-internal-dnat'].changesSince | Should -Be 'no changes since 2026-11-01'
+    }
+    It 'checks -ChangesSince before reading anything' {
+        { Invoke-IngressFlow -OutDir (Join-Path $TestDrive 'history-future') -ChangesSince '2099-01-01' } | Should -Throw '*ChangesSince must be in the past*'
+        $run = Invoke-IngressFlow -OutDir (Join-Path $TestDrive 'history-old') -ChangesSince '2025-01-01'
+        Get-Content (Join-Path $run.outDir 'console.txt') -Raw | Should -Match 'The Activity Log keeps 90 days; reading changes from 20\d\d-\d\d-\d\d instead of 2025-01-01'
+        ($run.summary | Where-Object apim -eq 'apim-internal-dnat').changesSince | Should -BeLike 'no changes since 20*'
     }
     It 'reads each resource group once' {
         $script:activityQueries.Count | Should -Be (@($script:activityQueries | Sort-Object -Unique).Count)
@@ -291,8 +314,8 @@ Describe 'End-to-end run: change history since the exposure window' {
         $report = Get-Content (Join-Path $script:hist.outDir 'ingress-report.md') -Raw
         $report | Should -Match '## Changes since 2026-11-01'
         $report | Should -Match 'securityRules/write'
-        @(Import-Csv (Join-Path $script:hist.outDir 'network-changes.csv')).Count | Should -Be 3
-        Get-Content (Join-Path $script:hist.outDir 'console.txt') -Raw | Should -Match "3 instance\(s\) had ingress-relevant changes"
+        @(Import-Csv (Join-Path $script:hist.outDir 'network-changes.csv')).Count | Should -Be 6
+        Get-Content (Join-Path $script:hist.outDir 'console.txt') -Raw | Should -Match "5 instance\(s\) had ingress-relevant changes"
     }
     It 'says unknown, not "no changes", when the Activity Log cannot be read' {
         $script:activityFailRg = 'rg-net'
@@ -314,6 +337,7 @@ Describe 'End-to-end run with -CheckGatewayPatch' {
     BeforeAll {
         Mock Invoke-RestMethod {
             if ($Uri -match 'apim-internal-') { throw 'No such host is known.' }
+            if ($Uri -match 'apim-none-open-westus') { return [pscustomobject]@{ RuntimeVersion = '0.52.31000.0' } }
             if ($Uri -match 'apim-external-ref') { return [pscustomobject]@{ RuntimeVersion = '0.52.31000.0' } }
             if ($Uri -match 'apim-unknown-sku') { return [pscustomobject]@{ RuntimeVersion = '0.53.4608.0' } }
             return [pscustomobject]@{ RuntimeVersion = '0.52.31936.0' }
@@ -322,8 +346,18 @@ Describe 'End-to-end run with -CheckGatewayPatch' {
         $script:ps = @{}; foreach ($s in $script:pr.summary) { $script:ps[$s.apim] = $s }
     }
     It 'rates each Classic gateway against the threshold' {
-        $script:ps['apim-none-open'].gatewayPatch | Should -Be 'patched (all 1 gateway(s))'
+        $script:ps['apim-external-broad'].gatewayPatch | Should -Be 'patched (all 1 gateway(s))'
         $script:ps['apim-external-ref'].gatewayPatch | Should -BeLike 'NOT PATCHED in 1 of 1 gateway(s)*0.52.31936*'
+    }
+    It 'probes every region of a multi-region instance and lets the worst gateway decide' {
+        $rows = @($script:pr.patchRows | Where-Object apim -eq 'apim-none-open')
+        $rows.Count | Should -Be 4
+        ($rows | Where-Object region -eq 'nearest region (default hostname)').patchStatus | Should -BeLike 'patched*'
+        ($rows | Where-Object region -eq 'eastus').gateway | Should -Be 'apim-none-open-eastus-01.regional.azure-api.net'
+        ($rows | Where-Object region -eq 'westus').patchStatus | Should -BeLike 'NOT PATCHED*'
+        ($rows | Where-Object region -eq 'northeurope').patchStatus | Should -Be 'not probed (gateway disabled in this region)'
+        $script:ps['apim-none-open'].gatewayPatch | Should -BeLike 'NOT PATCHED in 1 of 3 gateway(s)*'
+        Should -Invoke Invoke-RestMethod -Times 0 -ParameterFilter { $Uri -match 'apim-none-open-northeurope' }
     }
     It 'tells the reader to rerun from inside the VNet for an Internal instance' {
         $script:ps['apim-internal-locked'].gatewayPatch | Should -BeLike 'unknown in 1 of 1*'
@@ -339,7 +373,7 @@ Describe 'End-to-end run with -CheckGatewayPatch' {
     }
     It 'writes one row per gateway with its region' {
         $rows = @(Import-Csv (Join-Path $script:pr.outDir 'gateway-patch-status.csv'))
-        $rows.Count | Should -Be $script:pr.summary.Count
-        ($rows | Where-Object apim -eq 'apim-none-open').region | Should -BeLike '* (default hostname)'
+        $rows.Count | Should -Be ($script:pr.summary.Count + 3)   # three extra rows for the multi-region instance
+        ($rows | Where-Object apim -eq 'apim-external-broad').region | Should -BeLike '* (default hostname)'
     }
 }

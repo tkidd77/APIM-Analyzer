@@ -3,7 +3,8 @@
 <#
 Offline tests for the pure functions in Check-IngressExposure.ps1: CIDR width classification, NSG rule evaluation
 (priority, deny shadowing, service tags, port ranges), WAF policy assessment, APIM hostname matching, the per-mode
-reach decision, global policy parsing and the instance status. No Azure access needed.
+reach decision, global policy parsing, the instance status, the NSM patch rules and probe targets, retries and the
+token host guard, and the Activity Log change rules. No Azure access needed.
 
 Run:  Invoke-Pester ./tests
 #>
@@ -625,4 +626,116 @@ Describe 'Ranges, bypass and tables' {
     It 'does not call a range PRIVATE when it spans public space' { Get-RangeClass '10.255.255.0' '11.0.0.255' | Should -Be 'BROAD'; Get-RangeClass '10.0.0.0' '192.168.0.0' | Should -Not -Be 'PRIVATE'; Get-RangeClass '10.0.0.1' '10.0.0.200' | Should -Be 'PRIVATE' }
     It 'treats an NSG that admits any Front Door as bypassable' { Test-WafBypass 'AZURE-SHARED' $false '' | Should -BeTrue }
     It 'prints _None._ for an empty or null table' { ConvertTo-MdTable $null @('a') | Should -Be '_None._'; ConvertTo-MdTable @() @('a') | Should -Be '_None._' }
+}
+
+Describe 'Change history: what counts under a watched resource' {
+    BeforeAll {
+        $script:apimId2 = '/subscriptions/s1/resourceGroups/rg-apim/providers/Microsoft.ApiManagement/service/apim-a'
+        $script:nsgId2 = '/subscriptions/s1/resourceGroups/rg-net/providers/Microsoft.Network/networkSecurityGroups/nsg-apim'
+        $script:subnetId2 = '/subscriptions/s1/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet/subnets/snet-apim'
+        $script:vnetId2 = '/subscriptions/s1/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet'
+        function New-Event2([string]$Op, [string]$ResourceId, [string]$Status = 'Succeeded', [string]$Cid = '', [string]$Caller = '') {
+            [pscustomobject]@{ operationName = [pscustomobject]@{ value = $Op }; status = [pscustomobject]@{ value = $Status }; resourceId = $ResourceId
+                               eventTimestamp = '2026-11-20T10:00:00Z'; correlationId = $Cid; caller = $Caller }
+        }
+    }
+    It 'ignores <Case> under a watched NSG' -TestCases @(
+        @{ Case = 'a diagnostic setting'; Op = 'Microsoft.Insights/diagnosticSettings/write'; Tail = '/providers/Microsoft.Insights/diagnosticSettings/toLaw' }
+        @{ Case = 'a tag write'; Op = 'Microsoft.Resources/tags/write'; Tail = '/providers/Microsoft.Resources/tags/default' }
+        @{ Case = 'a role assignment'; Op = 'Microsoft.Authorization/roleAssignments/write'; Tail = '/providers/Microsoft.Authorization/roleAssignments/r1' }
+        @{ Case = 'a lock'; Op = 'Microsoft.Authorization/locks/write'; Tail = '/providers/Microsoft.Authorization/locks/noDelete' }
+    ) { Test-IngressChange (New-Event2 $Op "$($script:nsgId2)$Tail") $script:apimId2 @($script:nsgId2, $script:subnetId2) | Should -BeFalse }
+    It 'still counts a rule of the watched NSG and the NSG itself' {
+        Test-IngressChange (New-Event2 'Microsoft.Network/networkSecurityGroups/securityRules/write' "$($script:nsgId2)/securityRules/x") $script:apimId2 @($script:nsgId2) | Should -BeTrue
+        Test-IngressChange (New-Event2 'Microsoft.Network/networkSecurityGroups/delete' $script:nsgId2) $script:apimId2 @($script:nsgId2) | Should -BeTrue
+    }
+    It 'counts a write to the VNet that holds the subnet, but not a write to another subnet of it' {
+        Test-IngressChange (New-Event2 'Microsoft.Network/virtualNetworks/write' $script:vnetId2) $script:apimId2 @($script:subnetId2) @($script:vnetId2) | Should -BeTrue
+        Test-IngressChange (New-Event2 'Microsoft.Network/virtualNetworks/subnets/write' "$($script:vnetId2)/subnets/snet-other") $script:apimId2 @($script:subnetId2) @($script:vnetId2) | Should -BeFalse
+        Test-IngressChange (New-Event2 'Microsoft.Network/virtualNetworks/write' $script:vnetId2) $script:apimId2 @($script:subnetId2) | Should -BeFalse
+    }
+    It 'keeps two rules written by one deployment and drops only the APIM copy of a Resource Manager record' {
+        $r1 = New-Event2 'Microsoft.Network/networkSecurityGroups/securityRules/write' "$($script:nsgId2)/securityRules/AllowA" 'Succeeded' 'dep1' 'deploy@contoso.test'
+        $r2 = New-Event2 'Microsoft.Network/networkSecurityGroups/securityRules/write' "$($script:nsgId2)/securityRules/AllowB" 'Succeeded' 'dep1' 'deploy@contoso.test'
+        $r2again = New-Event2 'Microsoft.Network/networkSecurityGroups/securityRules/write' "$($script:nsgId2)/securityRules/AllowB" 'Succeeded' 'dep1' 'deploy@contoso.test'
+        $arm = New-Event2 'Microsoft.ApiManagement/service/policies/write' "$($script:apimId2)/policies/policy" 'Succeeded' 'dep1' 'deploy@contoso.test'
+        $own = New-Event2 'MICROSOFT.APIMANAGEMENT/SERVICE/POLICIES/WRITE' $script:apimId2 'Succeeded' 'DEP1' ''
+        $ownOnly = New-Event2 'MICROSOFT.APIMANAGEMENT/SERVICE/WRITE' $script:apimId2 'Succeeded' 'dep1' ''
+        $u = @(Select-UniqueChange @($own, $r2, $r1, $arm, $ownOnly, $r2again))
+        $u.Count | Should -Be 4
+        @($u | Where-Object { $_.resourceId -like '*/securityRules/*' }).Count | Should -Be 2
+        @($u | Where-Object { $_.operationName.value -ceq 'MICROSOFT.APIMANAGEMENT/SERVICE/POLICIES/WRITE' }).Count | Should -Be 0
+        @($u | Where-Object { $_.operationName.value -ceq 'MICROSOFT.APIMANAGEMENT/SERVICE/WRITE' }).Count | Should -Be 1
+    }
+}
+
+Describe 'Retrying: the 429 schedule, Retry-After on server errors and the real response shape' {
+    It 'waits 5, 10, 20, 40 and 60 seconds on a 429 without Retry-After, then gives up' {
+        $ex = [pscustomobject]@{ Response = $null }
+        @(1..5 | ForEach-Object { Get-RetryDelay $ex 429 $_ }) | Should -Be @(5, 10, 20, 40, 60)
+        Get-RetryDelay $ex 429 6 | Should -BeNullOrEmpty
+    }
+    It 'honours Retry-After on a 503 as well' {
+        $ex = [pscustomobject]@{ Response = [pscustomobject]@{ Headers = @{ 'Retry-After' = '25' } } }
+        Get-RetryDelay $ex 503 1 | Should -Be 25
+    }
+    It 'does not treat an HTTP error response as a transport failure' {
+        $resp = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::NotFound)
+        Test-TransportError ([Microsoft.PowerShell.Commands.HttpResponseException]::new('not found', $resp)) | Should -BeFalse
+    }
+    It 'reads Retry-After from PowerShell 7''s own HttpResponseException through Invoke-Arm' {
+        $script:calls2 = 0; $script:slept = @()
+        Mock Get-ArmToken { 'token' }
+        Mock Start-Sleep { $script:slept += $Seconds }
+        Mock Invoke-RestMethod {
+            $script:calls2++
+            if ($script:calls2 -eq 1) {
+                $resp = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::TooManyRequests)
+                $resp.Headers.RetryAfter = [System.Net.Http.Headers.RetryConditionHeaderValue]::new([timespan]::FromSeconds(17))
+                throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('throttled', $resp)
+            }
+            [pscustomobject]@{ value = @() }
+        }
+        $r = Invoke-Arm GET 'https://management.azure.com/subscriptions/s1/resourcegroups?api-version=2021-04-01'
+        $r.ok | Should -BeTrue
+        $script:slept | Should -Be @(17)
+    }
+    It 'gives up after six attempts on a persistent server error' {
+        Mock Get-ArmToken { 'token' }
+        Mock Start-Sleep { }
+        Mock Invoke-RestMethod { throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('down', [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::ServiceUnavailable)) }
+        $r = Invoke-Arm GET 'https://management.azure.com/x?api-version=1'
+        $r.ok | Should -BeFalse
+        Should -Invoke Invoke-RestMethod -Times 6 -Exactly
+    }
+}
+
+Describe 'Get-Paged keeps the first page and records a foreign nextLink as refused' {
+    It 'emits page one, never requests page two and notes the refusal once' {
+        $script:failures = @()
+        Mock Get-ArmToken { 'token' }
+        Mock Invoke-RestMethod { [pscustomobject]@{ value = @('first'); nextLink = 'https://attacker.example/providers/Microsoft.Cdn/page2?api-version=2026-10-01' } }
+        $items = @(Get-Paged 'https://management.azure.com/subscriptions/s1/providers/Microsoft.Cdn/profiles?api-version=2026-10-01')
+        $items | Should -Be @('first')
+        Should -Invoke Invoke-RestMethod -Times 1 -Exactly
+        @($script:failures).Count | Should -Be 1
+        $script:failures[0].error | Should -BeLike 'refused:*'
+        $script:failures[0].error | Should -Not -BeLike '*retry with api-version*'
+    }
+}
+
+Describe 'Global policy read as format=xml' {
+    It 'parses a policy whose expressions are XML-escaped and still finds the controls' {
+        $xml = '<policies><inbound><set-variable name="ip" value="@(context.Request.IpAddress != null &amp;&amp; context.Request.IpAddress.Length &lt; 40 ? &quot;ok&quot; : &quot;bad&quot;)" /><ip-filter action="allow"><address-range from="203.0.113.0" to="203.0.113.63" /></ip-filter><check-header name="X-Azure-FDID" failed-check-httpcode="403"><value>{{fdid}}</value></check-header><base /></inbound></policies>'
+        $p = Get-PolicyIngressControls $xml
+        $p.parsed | Should -BeTrue
+        $p.ipFilterAction | Should -Be 'allow'
+        $p.fdidCheck | Should -BeTrue
+    }
+    It 'cannot parse the same policy as rawxml returns it' {
+        $xml = '<policies><inbound><set-variable name="ip" value="@(context.Request.IpAddress != null && context.Request.IpAddress.Length < 40 ? "ok" : "bad")" /><base /></inbound></policies>'
+        $p = Get-PolicyIngressControls $xml
+        $p.parsed | Should -BeFalse
+        $p.note | Should -BeLike 'policy XML could not be parsed*'
+    }
 }
