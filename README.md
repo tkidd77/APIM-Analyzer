@@ -72,7 +72,7 @@ Malformed, duplicate or unrecognized `inScope` values stop the run rather than s
 - PowerShell 7+
 - Keep `Apim-Helpers.ps1` alongside the entry scripts; clone/download the repository rather than copying one script alone
 - Azure CLI (`az`), signed in with `az login`
-- **Reader** on the subscriptions you want to cover (the ingress script also reads NSGs, gateways, Front Doors, firewalls and the APIM global policy, all covered by Reader)
+- **Reader** on the subscriptions you want to cover (the ingress script also reads NSGs, gateways, Front Doors, firewalls, the APIM global policy and the Activity Log, all covered by Reader)
 - One tenant per run: the scripts read the enabled subscriptions of the current `az` tenant and say how many subscriptions they skip in each other tenant. For another tenant, run `az login --tenant <id>` and pass `-TenantId <id>`
 - For the audit script: **Log Analytics Reader** on the workspaces that hold Key Vault logs
 - For the follow-up analysis: also directory read access in Entra ID, to resolve object IDs
@@ -89,7 +89,8 @@ pwsh ./Check-ApimExposure.ps1
 
 # 1b. Who on the internet can reach the in-scope instances, through what, and how permissive is each path
 pwsh ./Check-IngressExposure.ps1
-# options: -TightPrefixLength 25 (treat /25 and smaller as tight; default 24), -AllInstances, -CheckGatewayPatch, -SkipPolicy
+# options: -TightPrefixLength 25 (treat /25 and smaller as tight; default 24), -AllInstances, -CheckGatewayPatch,
+#          -ChangesSince 2026-11-01 (Activity Log changes flagged from then), -SkipChangeHistory, -SkipPolicy
 
 # 2. Review Key Vault audit logs for the incident window
 pwsh ./Check-KeyVaultAudit.ps1
@@ -111,7 +112,7 @@ pwsh ./Check-ApimExposure.ps1 -TenantId <tenant-id> -ImpactedResourcesCsv ./impa
 pwsh ./Check-IngressExposure.ps1 -TenantId <tenant-id>
 ```
 
-You need Reader on the subscriptions that hold the instances. Nothing is written to Azure. The `-CheckGatewayPatch` option is off by default because it sends one HTTPS request to each instance's public gateway hostname; leave it off when you may only read configuration. The output folders hold that tenant's resource names, IDs and addresses: keep them out of the repository and share them only with the incident team.
+You need Reader on the subscriptions that hold the instances. Nothing is written to Azure. The Activity Log is read for changes since `-ChangesSince` (default 1 November 2026), which Reader covers; `-SkipChangeHistory` turns that off. The `-CheckGatewayPatch` option is off by default because it sends one HTTPS request to each gateway of each Classic instance; leave it off when you may only read configuration. The output folders hold that tenant's resource names, IDs and addresses: keep them out of the repository and share them only with the incident team.
 
 Output goes to `./apim-exposure/`, `./ingress-exposure/`, `./kv-audit/` and `./incident-analysis/`. It contains real resource names, IDs, identities and IP addresses. **Do not commit it.** The folders, and report formats such as `.docx` and `.pdf`, are listed in `.gitignore`.
 
@@ -235,9 +236,11 @@ Two endpoints matter for this incident:
 
 **Global policy** (`apim-policy-controls.csv`): an `ip-filter` allowlist and its width, and whether an `X-Azure-FDID` `check-header` exists (unconditional or inside a `choose`). Policies protect API requests at the gateway only, never the management endpoint, the developer portal or Git.
 
-**Patch level** (`-CheckGatewayPatch`, `gateway-patch-status.csv`): calls `https://<gateway>/internal-status-0123456789abcdef` on each instance's default gateway hostname and compares `RuntimeVersion` with NSM's thresholds (0.52.x patched from build 31936, 0.53.x from 31938; other patterns are v2/Consumption). Microsoft has not documented this endpoint; an unreachable or unparseable answer is `unknown`, never `patched`. Internal-mode instances are not reachable from outside their VNet.
+**Patch level** (`-CheckGatewayPatch`, `gateway-patch-status.csv`): calls `https://<gateway>/internal-status-0123456789abcdef` on each gateway of each Classic instance (the default hostname, plus every regional gateway of a multi-region instance; a region whose gateway is disabled is listed but not probed) and compares `RuntimeVersion` with NSM's thresholds: 0.52.x is patched from build 31936, 0.53.x from 31938. NSM gives builds such as 0.52.4150.0 and 0.53.4608.0 as the v2 / Consumption pattern, which was not vulnerable, so v2 and Consumption instances are `not applicable` and not probed, and a Classic instance that answers with such a short build, or with anything outside 0.52 / 0.53, is `UNRECOGNISED` (verify with Microsoft), never `NOT PATCHED`. The instance verdict is the worst of its gateways. Microsoft has not documented this endpoint; an unreachable or unparseable answer is `unknown`, never `patched`. An Internal-mode gateway resolves to a private address, so rerun the check from a machine inside or peered with the VNet.
 
-`ingress-report.md` gathers the key numbers, the per-instance table, the permissive pathways, the NSG findings, the WAF policies and what to do about each finding, with Microsoft's own guidance linked.
+**Changes since the exposure window** (`changesSince` column, `network-changes.csv`): every status describes today's configuration. The Activity Log is read from `-ChangesSince` (default 1 November 2026, at most 90 days back) for successful writes and deletes to each instance (service settings, private endpoint connections, the global policy, tenant access), its subnets and NSGs, and the front ends and WAF policies that reach it. API, product and other content deployments are ignored, and a change recorded by both Resource Manager and APIM counts once. An instance marked `CHANGED` may have been more exposed during the incident than its status shows: check what each change did. An unreadable Activity Log gives `unknown`, not `no changes`. `-SkipChangeHistory` turns the check off.
+
+`ingress-report.md` gathers the key numbers, the per-instance table, the changes since the exposure window, the permissive pathways, the NSG findings, the WAF policies and what to do about each finding, with Microsoft's own guidance linked.
 
 ## Known limitations
 
@@ -249,7 +252,7 @@ Two endpoints matter for this incident:
 - Azure service-tag classification in the analysis is IPv4-only. IPv6 callers have an unknown Azure-IP classification, not a confirmed non-Azure classification.
 - Log queries read both the `AzureDiagnostics` and the resource-specific `AZKVAuditLogs` schema. The `AZKVAuditLogs` column names were checked against Microsoft's table reference. The object-ID claim layout was not verified in every workspace.
 - Access through any unlogged path will not appear in Key Vault's logs.
-- The ingress script infers reachability from configuration; it does not probe. Service tags are opaque, partial denies are reported but not subtracted, only the global policy is read, and front ends it does not know (a reverse proxy on a VM, a non-Azure CDN) are not seen.
+- The ingress script infers reachability from configuration; it does not probe. Service tags are opaque, partial denies are reported but not subtracted, only the global policy is read, and front ends it does not know (a reverse proxy on a VM, a non-Azure CDN) are not seen. Its statuses describe today's configuration; the change-history check flags later changes but does not reconstruct the earlier state.
 - `Check-ApimExposure.ps1`, `Check-KeyVaultAudit.ps1`, `Analyze-Findings.ps1` and `Rotate-ApimCredential.ps1` were written and tested on Windows with PowerShell 7. `Check-IngressExposure.ps1` was developed on macOS with PowerShell 7.7, where the whole test suite also passes.
 - Azure Resource Manager is called directly with a token from `az account get-access-token`, not through `az rest`. On Windows, `az` is a batch file that cuts URLs at `&`, which broke paging in earlier versions.
 

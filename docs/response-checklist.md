@@ -105,4 +105,5 @@ From `Check-IngressExposure.ps1` (`ingress-report.md`). Microsoft's own list is 
 - [ ] Custom WAF allow rules for wide ranges, disabled managed rules and broad exclusions: narrow them
 - [ ] NSG allow rules on the APIM subnet for ports other than 80, 443, 3443 and 6390: remove them
 - [ ] Direct management API and Git access: disable unless used, regenerate the keys either way
-- [ ] Confirm the gateway patch level (`-CheckGatewayPatch`; NSM thresholds 0.52.31936 / 0.53.31938) and contact Microsoft if an instance is still below it
+- [ ] Instances marked `CHANGED` in the ingress summary (`network-changes.csv`): find out what each change did; a lock-down after 19 November means the instance was more exposed during the incident than its status shows
+- [ ] Confirm the gateway patch level (`-CheckGatewayPatch`; NSM thresholds 0.52.31936 / 0.53.31938 on Classic tiers, every region of a multi-region instance; v2 and Consumption are not applicable) and contact Microsoft if an instance is still below it or answers with an unrecognised build

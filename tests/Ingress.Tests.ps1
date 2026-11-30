@@ -550,7 +550,7 @@ Describe 'Change history (Activity Log)' {
         @{ Case = 'another instance whose name starts the same'; Op = 'Microsoft.ApiManagement/service/write'; Rid = '/subscriptions/s1/resourceGroups/rg-apim/providers/Microsoft.ApiManagement/service/apim-ab'; Status = 'Succeeded' }
     ) { Test-IngressChange (New-Event $Op $Rid $Status) $script:apimId $script:watch | Should -BeFalse }
     It 'builds one encoded Activity Log query per resource group' {
-        $u = Get-ActivityLogUrl 's1' 'rg-net' ([datetime]::new(2026, 11, 1, 0, 0, 0, 'Utc')) ([datetime]::new(2026, 11, 26, 8, 30, 0, 'Utc'))
+        $u = Get-ActivityLogUrl 's1' 'rg-net' ([datetime]::new(2026, 11, 1, 0, 0, 0, [DateTimeKind]::Utc)) ([datetime]::new(2026, 11, 26, 8, 30, 0, [DateTimeKind]::Utc))
         $u | Should -BeLike 'https://management.azure.com/subscriptions/s1/providers/Microsoft.Insights/eventtypes/management/values?api-version=2015-04-01&$filter=*'
         $u | Should -Not -Match ' '
         [uri]::UnescapeDataString($u) | Should -Match "eventTimestamp ge '2026-11-01T00:00:00Z' and eventTimestamp le '2026-11-26T08:30:00Z' and resourceGroupName eq 'rg-net'"
@@ -560,7 +560,7 @@ Describe 'Change history (Activity Log)' {
         Get-ResourceGroupKey 'not-an-id' | Should -Be ''
     }
     It 'formats timestamps as sortable UTC text' {
-        Format-EventTime ([datetime]::new(2026, 11, 20, 10, 0, 0, 'Utc')) | Should -Be '2026-11-20T10:00:00Z'
+        Format-EventTime ([datetime]::new(2026, 11, 20, 10, 0, 0, [DateTimeKind]::Utc)) | Should -Be '2026-11-20T10:00:00Z'
         Format-EventTime '2026-11-20T10:00:00Z' | Should -Be '2026-11-20T10:00:00Z'
     }
 }

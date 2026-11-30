@@ -263,6 +263,7 @@ Describe 'End-to-end run with a scope file from Check-ApimExposure.ps1' {
 Describe 'End-to-end run: change history since the exposure window' {
     BeforeAll {
         $script:activityFailRg = ''
+        $script:activityQueries.Clear()   # count only this run's Activity Log queries
         $script:hist = Invoke-IngressFlow -OutDir (Join-Path $TestDrive 'history')
         $script:hs = @{}; foreach ($s in $script:hist.summary) { $script:hs[$s.apim] = $s }
     }
